@@ -1,0 +1,25 @@
+{
+    "luci-app-modem-watchdog": {
+        "description": "Grant access to modem watchdog configuration",
+        "read": {
+            "uci": ["modem-watchdog"],
+            "file": {
+                "/etc/config/modem-watchdog": ["read"],
+                "/etc/init.d/modem-bearer-watchdog": ["exec"]
+            },
+            "ubus": {
+                "service": ["list"]
+            }
+        },
+        "write": {
+            "uci": ["modem-watchdog"],
+            "file": {
+                "/etc/config/modem-watchdog": ["write"],
+                "/etc/init.d/modem-bearer-watchdog": ["exec"]
+            },
+            "ubus": {
+                "service": ["list"]
+            }
+        }
+    }
+}

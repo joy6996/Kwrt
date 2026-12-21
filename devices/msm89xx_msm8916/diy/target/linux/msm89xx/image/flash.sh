@@ -1,0 +1,1134 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Flash OpenWrt to MSM8916 devices entirely via EDL.
+# Four modes:
+#   migrate     - stock Android -> OpenWrt (repartition + bootloader + boot + rootfs)
+#   update      - existing OpenWrt -> OpenWrt (boot + rootfs only)
+#   repartition - existing OpenWrt -> OpenWrt with a new partition table
+#                 (GPT + misc + recovery + overlay wipe; boot/rootfs untouched)
+#   backup      - dump the ENTIRE device (all partitions) to ./dump/ via EDL,
+#                 before you flash anything.  Make a copy of it.
+# Prerequisites: edl
+# Usage: run from the build output directory (bin/targets/...)
+
+set -euo pipefail
+
+# Temp files - cleaned up on exit
+firmware_tmp=""
+gpt_tmp=""
+trap 'rm -rf "$firmware_tmp" "$gpt_tmp"' EXIT
+
+# rootfs_data occupies the tail of the eMMC (several GiB). For a "factory clean"
+# overlay we only destroy the primary ext4 superblock: the boot hook
+# lib/preinit/79-check-rootfs-data probes ONLY the primary superblock and
+# reformats with `mkfs.ext4 -q -F -L rootfs_data` when it is gone. The old
+# filesystem beyond this window is logically overwritten by that mkfs.
+# 4096 sectors = 2 MiB (superblock at byte 1024, wide margin).
+#
+# The wipe is done with a raw zero-write ("edl ws"), NOT "edl e"/"edl ep":
+# see wipe_rootfs_data() for why the erase op is unusable on this device.
+ROOTFS_DATA_WIPE_SECTORS="${ROOTFS_DATA_WIPE_SECTORS:-4096}"
+
+MODE=""
+ERASE_CONFIG=""      # update only: "keep" or "erase"
+ASSUME_YES=false
+REFRESH_BACKUP=false   # --refresh-backup: re-read saved/ even if complete
+BOARD_TOKEN=""       # e.g. "mifib-v12"; selects which board's images to use
+GPT_DUMP=""
+TOT_SECTORS=""
+boot_path=""
+rootfs_path=""
+gpt_path=""
+recovery_path=""
+firmware_dir=""
+DUMP_DIR=""           # --mode backup partition-wise output dir (default ./<device>-dump)
+DUMP_MODE=""          # --mode backup method: full | partitions (empty = prompt)
+DEVICE_NAME=""        # --device-name: names the dump; resolved/prompted if empty
+DEVICE_NAME_FILE=".flash-device-name"   # remembers which unit a dump belongs to
+
+die() {
+    echo "[-] Error: $*" >&2
+    exit 1
+}
+
+require_cmd() {
+    command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+usage() {
+    cat <<'EOF'
+Flash OpenWrt to MSM8916 devices via EDL.
+
+Usage: flash.sh [options]
+
+Options:
+  --mode migrate     Stock Android -> OpenWrt (repartition + bootloader).
+  --mode update      Existing OpenWrt -> OpenWrt (boot + rootfs only).
+  --mode repartition Existing OpenWrt -> new partition table (GPT + misc +
+                     recovery), wiping the overlay. boot/rootfs are kept, so
+                     follow with --mode update on an older rootfs (see the
+                     recovery README: the boot-count hook lives in userspace).
+  --mode backup      Dump the whole device before flashing. The dump is named
+                     after the device so a dump from another unit is never
+                     mistaken for this one. Two methods:
+                       1) full raw image   -> ./<device>-dump.bin  (edl rf)
+                       2) partition-wise   -> ./<device>-dump/      (edl rl)
+                     Interactive prompt unless --dump-mode is given.
+  --device-name <n>  Name for this device's dump (also used to match a prior
+                     dump before flashing). Asked interactively if omitted.
+  --dump-mode {full|partitions}
+                     Force the --mode backup method (default: prompt / partitions).
+  --dump-dir <path>  Output dir for partition-wise dump (default: ./<device>-dump).
+  --erase-config     Update mode: wipe the rootfs_data overlay (factory clean).
+  --keep-config      Update mode: keep /etc, packages and dumped firmware.
+  --yes              Skip the interactive confirmation. Requires --mode.
+  --refresh-backup   Re-read the 7 radio partitions into ./saved/ even when a
+                     complete backup is already there (default: keep it).
+  --board <name>     Use this board's images, e.g. --board mifib-v12.
+                     Required when the directory holds more than one board.
+  --help             Show this help.
+
+With no options an interactive menu is shown.
+EOF
+}
+
+# Sector count a GPT image was built for: the primary header at LBA 1 stores
+# the backup header LBA at byte offset 32, and the table is laid out to end at
+# the last sector of the medium.
+gpt_sectors() {
+    local alt_lba
+    alt_lba=$(od -An -tu8 -j 544 -N 8 "$1" | tr -d '[:space:]')
+    if [ -z "$alt_lba" ] || ! [[ "$alt_lba" =~ ^[0-9]+$ ]] || (( alt_lba < 67 )); then
+        return 1
+    fi
+    echo $((alt_lba + 1))
+}
+
+# Sector count of the medium, from the dump check_edl captured.
+device_sectors() {
+    local hex
+    hex=$(printf '%s\n' "$GPT_DUMP" | sed -n 's/.*sectors:\(0x[0-9A-Fa-f][0-9A-Fa-f]*\).*/\1/p' | tail -n 1)
+    if [ -z "$hex" ]; then
+        return 1
+    fi
+    echo $((hex))
+}
+
+# Choose the GPT table to write, and refuse when none of them fits.
+#
+# Units of the same board carry different eMMC sizes (7,634,944 vs 7,405,568
+# sectors on ufi003-mb-v02), and the table is laid out to end at the last
+# sector: flash_gpt writes the backup entries at TOT_SECTORS-33 and the backup
+# header at TOT_SECTORS-1.  Taking TOT_SECTORS from the image itself, as this
+# script used to, can only ever agree with the image, so a table built for the
+# larger part was written past the end of a smaller one.  The firehose rejected
+# those writes, the script still exited 0, and the unit stayed in EDL (#71).
+#
+# Exact match wins.  Otherwise take the largest table that fits, which is what
+# keeps a third population from bricking.  Otherwise refuse before the first
+# sector is written.
+select_gpt() {
+    local dev img f size best="" best_size=0
+
+    dev=$(device_sectors) || die "cannot read the medium's sector count from 'edl printgpt'.
+    The dump has no 'sectors:0x...' line, and this script will not guess: a
+    table written past the end of the medium leaves the unit in EDL with a
+    zero exit status. Report this, do not retry with a different mode."
+    img=$(gpt_sectors "$gpt_path") || die "cannot read the sector count from $(basename "$gpt_path")"
+
+    if (( img <= dev )); then
+        TOT_SECTORS="$img"
+        if (( img < dev )); then
+            echo "[!] the table ends $((dev - img)) sectors before the end of the medium" >&2
+        fi
+        return 0
+    fi
+
+    for f in *-squashfs-gpt*.bin; do
+        if [ ! -f "$f" ]; then
+            continue
+        fi
+        if [ -n "$BOARD_TOKEN" ] && [[ "$f" != *"$BOARD_TOKEN"* ]]; then
+            continue
+        fi
+        if ! size=$(gpt_sectors "$f"); then
+            continue
+        fi
+        if (( size > dev )); then
+            continue
+        fi
+        if (( size > best_size )); then
+            best="$f"
+            best_size="$size"
+        fi
+    done
+
+    if [ -z "$best" ]; then
+        die "no GPT table here fits this device.
+    device: $dev sectors
+    table:  $(basename "$gpt_path"), built for $img sectors
+
+    A table whose backup header sits past the last sector cannot be written,
+    and writing one is what leaves a unit in EDL. This unit has a different
+    eMMC population from the one this release was built for."
+    fi
+
+    echo "[!] $(basename "$gpt_path") is built for $img sectors; using $(basename "$best") ($best_size) instead" >&2
+    gpt_path="$best"
+    TOT_SECTORS="$best_size"
+}
+
+parse_args() {
+    local saw_keep=false saw_erase=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --mode)
+                [[ $# -ge 2 ]] || die "--mode requires an argument"
+                MODE="$2"
+                [[ "$MODE" == "migrate" || "$MODE" == "update" || \
+                   "$MODE" == "repartition" || "$MODE" == "backup" ]] \
+                    || die "--mode must be 'migrate', 'update', 'repartition' or 'backup'"
+                shift 2
+                ;;
+            --erase-config)
+                saw_erase=true; ERASE_CONFIG="erase"; shift ;;
+            --keep-config)
+                saw_keep=true; ERASE_CONFIG="keep"; shift ;;
+            --yes)
+                ASSUME_YES=true; shift ;;
+            --refresh-backup)
+                REFRESH_BACKUP=true; shift ;;
+            --board)
+                [[ $# -ge 2 ]] || die "--board requires an argument"
+                BOARD_TOKEN="$2"; shift 2 ;;
+            --dump-dir)
+                [[ $# -ge 2 ]] || die "--dump-dir requires an argument"
+                DUMP_DIR="$2"; shift 2 ;;
+            --dump-mode)
+                [[ $# -ge 2 ]] || die "--dump-mode requires an argument"
+                DUMP_MODE="$2"
+                [[ "$DUMP_MODE" == "full" || "$DUMP_MODE" == "partitions" ]] \
+                    || die "--dump-mode must be 'full' or 'partitions'"
+                shift 2 ;;
+            --device-name)
+                [[ $# -ge 2 ]] || die "--device-name requires an argument"
+                DEVICE_NAME="$2"; shift 2 ;;
+            --help|-h)
+                usage; exit 0 ;;
+            *)
+                die "unknown option: $1 (try --help)" ;;
+        esac
+    done
+
+    if [[ "$saw_keep" == true && "$saw_erase" == true ]]; then
+        die "--keep-config and --erase-config are mutually exclusive"
+    fi
+    if [[ "$ERASE_CONFIG" == "erase" && "$MODE" != "update" ]]; then
+        die "--erase-config is only valid with --mode update"
+    fi
+    if [[ "$ERASE_CONFIG" == "keep" && "$MODE" != "update" ]]; then
+        die "--keep-config is only valid with --mode update"
+    fi
+    if [[ "$ASSUME_YES" == true && -z "$MODE" ]]; then
+        die "--yes requires --mode (refusing to guess in unattended mode)"
+    fi
+}
+
+show_menu() {
+    echo "=== OpenWrt MSM8916 EDL Flash Script ==="
+    echo
+    echo "  1) Migrate from stock Android to OpenWrt"
+    echo "     (DESTRUCTIVE: repartitions the eMMC, flashes the bootloader,"
+    echo "      wipes Android)"
+    echo "  2) Update an existing OpenWrt install"
+    echo "     (flashes boot + rootfs only; partition table left untouched)"
+    echo "  3) Repartition an existing OpenWrt install"
+    echo "     (rewrites the GPT, adds misc + recovery, wipes the overlay;"
+    echo "      boot + rootfs are kept)"
+    echo "  4) Back up the whole device (EDL dump - do this FIRST; named after the device)"
+    echo
+    local choice
+    while true; do
+        read -r -p "Choice [1/2/3]: " choice
+        case "$choice" in
+            1) MODE="migrate"; return ;;
+            2) MODE="update";  return ;;
+            3) MODE="repartition"; return ;;
+            4) MODE="backup"; return ;;
+            *) echo "[!] Please enter 1, 2 or 3." ;;
+        esac
+    done
+}
+
+find_image() {
+    local dir="$1" pattern="$2" file
+    local -a args=(-maxdepth 1 -type f -name "$pattern")
+    # A directory can hold several boards' images; without this filter
+    # find(1) returns whichever name sorts first, i.e. the WRONG board.
+    [[ -n "$BOARD_TOKEN" ]] && args+=(-iname "*${BOARD_TOKEN}*")
+    file=$(find "$dir" "${args[@]}" 2>/dev/null | sort | head -n 1 || true)
+    if [[ -z "${file:-}" ]]; then
+        echo "[-] Error: Image not found with pattern: $pattern (board: ${BOARD_TOKEN:-any})" >&2
+        return 1
+    fi
+    echo "$file"
+}
+
+# Work out which board's images to use. Derived from the GPT filenames when
+# --board was not given, so a single-board directory keeps working unchanged.
+resolve_board_token() {
+    [[ -n "$BOARD_TOKEN" ]] && return 0
+    local tokens n
+    tokens=$(find . -maxdepth 1 -type f \
+                  \( -name '*-squashfs-gpt_both0.bin' -o -name '*-squashfs-boot.img' \) \
+                  2>/dev/null \
+             | while read -r f; do board_token "$f"; done | sort -u)
+    n=$(printf '%s\n' "$tokens" | grep -c . || true)
+    case "$n" in
+        1) BOARD_TOKEN="$tokens" ;;
+        0) die "no OpenWrt images found in $(pwd)" ;;
+        *) die "images for several boards are present here:
+$(printf '    %s\n' $tokens)
+    Re-run with --board <name> to pick one." ;;
+    esac
+}
+
+# Board token from an image filename, e.g.
+#   ...-generic-mifib-v12-squashfs-boot.img -> "mifib-v12"
+board_token() {
+    local base
+    base=$(basename "${1:-}")
+    base=${base#*-generic-}
+    printf '%s\n' "${base%%-squashfs-*}"
+}
+
+# Like find_image but silent when absent (the recovery image only exists for
+# boards whose GPT has the 'recovery' partition).
+#
+# The board token is preferred so that a directory holding several boards'
+# recovery images can never flash the wrong one; an unqualified match is only
+# accepted when it is unambiguous. Legacy '*DIAG*' boot-images from build
+# output directories are always excluded.
+find_optional_image() {  # $1=dir  $2=pattern  [$3=exact filename]
+    local dir="$1" pattern="$2" exact="${3:-}" token candidates
+    token="${BOARD_TOKEN:-$(board_token "${boot_path:-}")}"
+
+    # An exact name always wins.  A build directory can hold several
+    # '*recovery*' files (leftover '-embedded'/'-ext'/'-test' images from
+    # experiments) and the alphabetically first one is not necessarily the
+    # release image.
+    if [[ -n "$exact" && -f "$dir/$exact" ]]; then
+        printf '%s\n' "$dir/$exact"
+        return 0
+    fi
+
+    if [[ -n "$token" ]]; then
+        candidates=$(find "$dir" -maxdepth 1 -type f -name "$pattern" \
+                          -iname "*${token}*" ! -iname '*diag*' 2>/dev/null | sort)
+        if [[ -n "$candidates" ]]; then
+            printf '%s\n' "$candidates" | head -n 1
+            return 0
+        fi
+    fi
+
+    candidates=$(find "$dir" -maxdepth 1 -type f -name "$pattern" \
+                      ! -iname '*diag*' 2>/dev/null | sort)
+    if [[ "$(printf '%s\n' "$candidates" | grep -c .)" == 1 ]]; then
+        printf '%s\n' "$candidates"
+    fi
+}
+
+# Verify the device is reachable in EDL and, for update mode, that the OpenWrt
+# GPT (boot + rootfs) is already present. edl resolves partitions via the GPT,
+# so update mode must never be used on a non-OpenWrt device.
+check_edl() {
+    require_cmd edl
+
+    if lsusb 2>/dev/null | grep -q '05c6:9008'; then
+        echo "[+] EDL device detected (05c6:9008)"
+    else
+        echo "[!] Warning: no 05c6:9008 device on USB; relying on edl handshake"
+    fi
+
+    echo "[*] Talking to device (edl printgpt)..."
+    if ! GPT_DUMP="$(edl printgpt 2>&1)"; then
+        die "edl printgpt failed - is the device in EDL mode?"
+    fi
+
+    if [[ "$MODE" == "update" || "$MODE" == "repartition" ]]; then
+        if ! grep -qw boot <<<"$GPT_DUMP" || ! grep -qw rootfs <<<"$GPT_DUMP"; then
+            die "the device does not have an OpenWrt GPT (boot/rootfs not found).
+    This looks like a stock/Android device. Use 'Migrate' (mode 1) instead."
+        fi
+        echo "[+] OpenWrt GPT found (boot + rootfs present)"
+    fi
+}
+
+detect_images_migrate() {
+    resolve_board_token
+    echo "[*] Detecting OpenWrt images (board: $BOARD_TOKEN)..."
+    gpt_path=$(find_image "." "*-squashfs-gpt_both0.bin") || exit 1
+    boot_path=$(find_image "." "*-squashfs-boot.img")     || exit 1
+    rootfs_path=$(find_image "." "*-squashfs-system.img") || exit 1
+    recovery_path=$(find_optional_image "." "*recovery*.img" "recovery-${BOARD_TOKEN}.img")
+
+    select_gpt
+
+    echo "[+] GPT:      $(basename "$gpt_path") (${TOT_SECTORS} sectors)"
+    echo "[+] Boot:     $(basename "$boot_path")"
+    echo "[+] Rootfs:   $(basename "$rootfs_path")"
+    if [[ -n "$recovery_path" ]]; then
+        echo "[+] Recovery: $(basename "$recovery_path")"
+    fi
+}
+
+detect_images_update() {
+    resolve_board_token
+    echo "[*] Detecting OpenWrt images (board: $BOARD_TOKEN)..."
+    boot_path=$(find_image "." "*-squashfs-boot.img")     || exit 1
+    rootfs_path=$(find_image "." "*-squashfs-system.img") || exit 1
+    recovery_path=$(find_optional_image "." "*recovery*.img" "recovery-${BOARD_TOKEN}.img")
+
+    echo "[+] Boot:   $(basename "$boot_path")"
+    echo "[+] Rootfs: $(basename "$rootfs_path")"
+    if [[ -n "$recovery_path" ]]; then
+        echo "[+] Recovery: $(basename "$recovery_path")"
+    fi
+}
+
+# Partition names live in the GPT entry array as UTF-16LE, so grep cannot see
+# them directly: flatten the image to hex and search for the encoded name.
+# Used to refuse a 'repartition' run with an ungated GPT *before* anything is
+# written to the device.
+gpt_has_partition() {  # $1=image  $2=partition-name
+    local img="$1" lba nent esz sectors hex blob
+    lba=$(od -An -tu8 -j 584 -N 8 "$img" | tr -d '[:space:]')     # header+72
+    nent=$(od -An -tu4 -j 592 -N 4 "$img" | tr -d '[:space:]')    # header+80
+    esz=$(od -An -tu4 -j 596 -N 4 "$img" | tr -d '[:space:]')     # header+84
+    if ! [[ "$lba" =~ ^[0-9]+$ && "$nent" =~ ^[0-9]+$ && "$esz" =~ ^[0-9]+$ ]]; then
+        return 1
+    fi
+    sectors=$(( (nent * esz + 511) / 512 ))
+    # Only the PRIMARY entry array: the backup copy at the end of the image
+    # carries the same names and would make an ungated GPT look gated.
+    hex=$(printf '%s' "$2" | od -An -tx1 -v | tr -d '[:space:]')
+    hex=$(printf '%s' "$hex" | sed 's/../&00/g')   # UTF-16LE + NUL terminator
+    blob=$(dd if="$img" bs=512 skip="$lba" count="$sectors" status=none \
+           | od -An -tx1 -v | tr -d '[:space:]')
+    [[ "$blob" == *"$hex"* ]]
+}
+
+detect_images_repartition() {
+    resolve_board_token
+    echo "[*] Detecting OpenWrt images (board: $BOARD_TOKEN)..."
+    gpt_path=$(find_image "." "*-squashfs-gpt_both0.bin") || exit 1
+    recovery_path=$(find_optional_image "." "*recovery*.img" "recovery-${BOARD_TOKEN}.img")
+
+    select_gpt
+
+    # Pre-flight, before a single sector is written: this mode exists to ADD
+    # the rescue partitions, so an ungated GPT or a missing rescue image must
+    # abort while the device is still untouched.
+    if ! gpt_has_partition "$gpt_path" misc || \
+       ! gpt_has_partition "$gpt_path" recovery; then
+        die "this image's GPT has no 'misc' + 'recovery' partitions.
+    Repartitioning would not add a rescue system - and would still wipe the
+    overlay. Rebuild the image with GPT_RECOVERY := 1 for this board
+    (msm89xx/image/msm8916.mk)."
+    fi
+    if [[ -z "$recovery_path" ]]; then
+        die "no recovery image found in $(pwd) (pattern: *recovery*.img).
+    Repartitioning would create an empty 'recovery' partition.
+    Get recovery-<board>.img from the release and re-run the script."
+    fi
+
+    echo "[+] GPT:      $(basename "$gpt_path") (${TOT_SECTORS} sectors)"
+    echo "[+] Recovery: $(basename "$recovery_path")"
+    echo "[*] boot + rootfs are left untouched"
+}
+
+# Extract the Qualcomm bootloader blobs (migrate only).
+extract_firmware() {
+    echo
+    echo "=== Firmware bundle (.zip) ==="
+    local zip_path
+    zip_path="$(find_image "." "*-firmware.zip" || true)"
+
+    if [[ -n "${zip_path:-}" ]]; then
+        echo "[*] Found firmware ZIP: $(basename "$zip_path")"
+        firmware_tmp="$(mktemp -d)"
+        echo "[*] Extracting .mbn files..."
+        unzip -q -j -d "$firmware_tmp" "$zip_path" "*.mbn" || \
+            die "failed to extract .mbn files from ZIP"
+        firmware_dir="$firmware_tmp"
+    else
+        echo "[!] No firmware ZIP found in the current directory"
+        echo "=== Qualcomm Firmware Directory (fallback) ==="
+        read -e -r -p "Drag the folder with .mbn files (aboot, hyp, rpm, sbl1, tz): " firmware_dir
+        firmware_dir="${firmware_dir//\"/}"
+        firmware_dir="${firmware_dir//\'/}"
+        firmware_dir="${firmware_dir// /}"
+    fi
+
+    [[ -n "$firmware_dir" && -d "$firmware_dir" ]] \
+        || die "invalid firmware directory: $firmware_dir"
+
+    echo "[*] Using firmware directory: $firmware_dir"
+    echo
+}
+
+verify_mbn() {
+    echo "[*] Verifying firmware partitions..."
+    local part missing=false
+    for part in aboot hyp rpm sbl1 tz; do
+        if [[ ! -f "$firmware_dir/${part}.mbn" ]]; then
+            echo "[-] ${part}.mbn not found"
+            missing=true
+        else
+            echo "[+] ${part}.mbn"
+        fi
+    done
+    [[ "$missing" == false ]] || die "missing required .mbn files"
+}
+
+prompt_config() {
+    if [[ -n "$ERASE_CONFIG" ]]; then
+        return
+    fi
+    echo
+    echo "Config overlay (rootfs_data):"
+    echo "  y) KEEP  - preserve /etc, packages and the dumped modem/Wi-Fi firmware"
+    echo "  n) ERASE - wipe the overlay for a factory-clean first boot"
+    echo "             (fast: 2 MiB superblock wipe, reformatted on boot;"
+    echo "              modem firmware is re-dumped automatically)"
+    local reply
+    read -r -p "Keep configuration? [Y/n]: " reply
+    case "$reply" in
+        [Nn]*) ERASE_CONFIG="erase" ;;
+        *)     ERASE_CONFIG="keep" ;;
+    esac
+}
+
+confirm_migrate() {
+    if [[ "$ASSUME_YES" == true ]]; then
+        return
+    fi
+    echo
+    echo "!!! WARNING: MIGRATE is DESTRUCTIVE !!!"
+    echo "    This will repartition the eMMC, flash the bootloader and ERASE"
+    echo "    stock Android (including its userdata) from this device."
+    local confirm
+    read -r -p "Type 'yes' to continue: " confirm
+    [[ "$confirm" == "yes" ]] || { echo "[!] Cancelled"; exit 0; }
+}
+
+confirm_update() {
+    if [[ "$ASSUME_YES" == true ]]; then
+        return
+    fi
+    local confirm
+    echo
+    read -r -p "Continue with the update? (y/N): " confirm
+    [[ "$confirm" =~ ^[Yy]$ ]] || { echo "[!] Cancelled"; exit 0; }
+}
+
+confirm_repartition() {
+    if [[ "$ASSUME_YES" == true ]]; then
+        return
+    fi
+    echo
+    echo "!!! WARNING: REPARTITION wipes the configuration overlay !!!"
+    echo "    The eMMC partition table is rewritten to add 'misc' and"
+    echo "    'recovery', the rescue image is installed, and rootfs_data is"
+    echo "    erased - the device will boot with FACTORY DEFAULT settings."
+    echo "    boot, rootfs, the bootloader and the radio partitions are kept."
+    local confirm
+    read -r -p "Type 'yes' to continue: " confirm
+    [[ "$confirm" == "yes" ]] || { echo "[!] Cancelled"; exit 0; }
+}
+
+# True when ./saved/ holds a complete, non-empty set of the 7 radio partitions.
+saved_backup_complete() {
+    local n
+    for n in fsc fsg modemst1 modemst2 modem persist sec; do
+        [[ -s "saved/$n.bin" ]] || return 1
+    done
+    return 0
+}
+
+# Back up the device-unique radio/calibration partitions. This runs BEFORE any
+# write, so if any single backup fails we abort with the device completely
+# untouched. Each read is validated (exit code AND a non-empty file) so a
+# "successful" but empty/truncated read can never slip through to the restore
+# step after the eMMC has been repartitioned.
+backup_radio() {
+    mkdir -p saved
+    echo
+    echo "=== Partition Backup (EDL) ==="
+    echo "[*] Saving radio/calibration partitions to ./saved/"
+    echo "    (runs before anything is written; any failure aborts safely)"
+
+    # Guard: a COMPLETE backup is never overwritten.  Re-running a flash after a
+    # mid-flight failure must not replace the only good copy with the device's
+    # current (possibly half-restored) state.  An INCOMPLETE one is moved aside
+    # rather than merged, so a stale file from another layout can never slip in.
+    if saved_backup_complete; then
+        if [[ "$REFRESH_BACKUP" != true ]]; then
+            echo "[+] A complete radio backup is already present - keeping it:"
+            local k
+            for k in fsc fsg modemst1 modemst2 modem persist sec; do
+                printf '    %-9s %12s bytes\n' "$k" "$(wc -c < "saved/$k.bin")"
+            done
+            echo "    (pass --refresh-backup to re-read them from the device)"
+            return 0
+        fi
+        local keep="saved.old.$(date +%Y%m%d-%H%M%S)"
+        echo "[!] --refresh-backup: moving the current ./saved/ to ./$keep"
+        mv saved "$keep" || die "moving ./saved aside"
+        mkdir -p saved
+    elif [[ -d saved ]] && [[ -n "$(ls -A saved 2>/dev/null)" ]]; then
+        local keep="saved.partial.$(date +%Y%m%d-%H%M%S)"
+        echo "[!] ./saved/ is INCOMPLETE - moving it to ./$keep before re-reading"
+        mv saved "$keep" || die "moving the incomplete ./saved aside"
+        mkdir -p saved
+    fi
+
+    local n tmp
+    for n in fsc fsg modemst1 modemst2 modem persist sec; do
+        echo "[*] Backing up $n..."
+        tmp="saved/$n.bin.new"
+        rm -f "$tmp"
+        if ! edl r "$n" "$tmp"; then
+            rm -f "$tmp"
+            die "BACKUP FAILED for '$n' (edl read returned an error).
+    No changes have been made to the device - nothing was repartitioned or flashed.
+    Fix the EDL connection and run the script again."
+        fi
+        if [[ ! -s "$tmp" ]]; then
+            rm -f "$tmp"
+            die "BACKUP FAILED for '$n' (the backup file is empty or was not created).
+    Refusing to repartition without a valid backup.
+    No changes have been made to the device - nothing was repartitioned or flashed.
+    Fix the EDL connection and run the script again."
+        fi
+        mv -f "$tmp" "saved/$n.bin"
+        echo "    -> saved/$n.bin ($(wc -c < "saved/$n.bin") bytes)"
+    done
+    echo "[+] Backup complete: all 7 partitions saved to ./saved/"
+}
+
+# Read the small radio partitions back and compare them with the backup.  A
+# silently truncated write is exactly what leaves a device with a corrupt
+# modemst2 (no IMEI, modem detached), so this is worth the extra EDL sessions.
+# Only the small partitions are read back - modem (64 MiB) and persist (32 MiB)
+# would double the flash time for little gain.
+verify_radio_restore() {
+    local n tmp bad=0
+    echo "[*] Verifying the restored partitions (read-back)..."
+    for n in fsc fsg modemst1 modemst2 sec; do
+        tmp=$(mktemp)
+        if edl r "$n" "$tmp" >/dev/null 2>&1; then
+            if cmp -s "$tmp" "saved/$n.bin"; then
+                echo "    [ok] $n"
+            else
+                echo "    [MISMATCH] $n" >&2
+                bad=1
+            fi
+        else
+            echo "    [!] could not read '$n' back (skipped)"
+        fi
+        rm -f "$tmp"
+    done
+    if (( bad )); then
+        die "read-back verification FAILED - the restored data does not match ./saved/.
+    Do not boot this device yet.  Re-enter EDL and rewrite the partition(s)
+    reported as MISMATCH with:
+        edl w <partition> saved/<partition>.bin"
+    fi
+    echo "[+] Read-back verification passed"
+}
+
+restore_radio() {
+    echo
+    echo "=== Partition Restoration (EDL) ==="
+    local n len fsz attempt ok
+
+    # Pre-flight 1: never start restoring unless every backup is present, so we
+    # cannot half-restore and leave the radio partitions inconsistent.
+    for n in fsc fsg modemst1 modemst2 modem persist sec; do
+        [[ -s "saved/$n.bin" ]] || die "missing backup file saved/$n.bin - refusing to restore"
+    done
+
+    # Pre-flight 2: every backup must fit the partition in the CURRENT GPT.
+    # This catches a ./saved/ that was taken from a different layout before a
+    # single byte is written.
+    for n in fsc fsg modemst1 modemst2 modem persist sec; do
+        len=$(gpt_field "$n" Length)
+        [[ -n "$len" ]] || continue
+        fsz=$(wc -c < "saved/$n.bin")
+        if (( fsz > 0x$len )); then
+            die "saved/$n.bin is $fsz bytes but the '$n' partition is only $(( 0x$len )) bytes.
+    That backup does not belong to this partition layout - refusing to write it.
+    Nothing has been changed on the device."
+        fi
+    done
+
+    # A write can drop the EDL session (the device resets and comes back in
+    # Sahara error state).  Retry, and if it still fails print an exact recipe
+    # instead of leaving the user to guess.
+    for n in fsc fsg modemst1 modemst2 modem persist sec; do
+        ok=false
+        for attempt in 1 2 3; do
+            echo "[*] Restoring $n (attempt $attempt/3)..."
+            if edl w "$n" "saved/$n.bin"; then ok=true; break; fi
+            echo "[!] write of '$n' failed"
+            if (( attempt < 3 )); then
+                echo "    retrying in 3 s..."
+                sleep 3
+            fi
+        done
+        if [[ "$ok" != true ]]; then
+            die "restoring '$n' failed after 3 attempts.
+    The device most likely dropped out of EDL (Sahara error state). Nothing after
+    '$n' was written and ./saved/ is untouched - your backups are safe.
+
+    To finish by hand:
+      1) power-cycle the device, then re-enter EDL (test point / EDL button)
+      2) edl printgpt                       # the partition must be listed
+      3) edl w <partition> saved/<file>.bin  # PARTITION first, FILE second
+         e.g.  edl w modemst2 saved/modemst2.bin
+         (fsc fsg modemst1 modemst2 modem persist sec)
+      4) ./<this>-flash.sh --mode update --erase-config --yes
+         # flashes boot + rootfs + recovery and wipes rootfs_data"
+        fi
+    done
+    echo "[+] All 7 radio partitions restored"
+    verify_radio_restore
+}
+
+# Sanitize a device name into a safe filename component (letters, digits, . _ -).
+sanitize_device_name() {
+    printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '-' | sed -e 's/--*/-/g' -e 's/^-//' -e 's/-$//'
+}
+
+# Best-effort device name straight from edl (eMMC/UFS prod_name). Empty if none.
+# NOTE: prod_name is the chip MODEL, not a per-unit serial, so it is only used as
+# a default suggestion - the user is still asked to name the device.
+edl_device_name() {
+    local out prod="" line
+    out=$(timeout 15 edl getstorageinfo 2>/dev/null) || return 0
+    while IFS= read -r line; do
+        case "$line" in
+            prod_name:*) prod="${line#prod_name:}"; prod="${prod# }" ; break ;;
+        esac
+    done <<< "$out"
+    if [[ -n "$prod" ]]; then printf '%s' "$prod"; fi
+    return 0
+}
+
+# Resolve the name that identifies THIS device's dump. Order: --device-name,
+# a previously saved name, then an edl-derived/board default, then ask the user.
+# The result is stored in DEVICE_NAME and persisted so later runs (migrate/
+# update) can tell this unit's dump apart from another device's.
+resolve_device_name_for_dump() {
+    if [[ -n "$DEVICE_NAME" ]]; then
+        DEVICE_NAME=$(sanitize_device_name "$DEVICE_NAME")
+    elif [[ -s "$DEVICE_NAME_FILE" ]]; then
+        DEVICE_NAME=$(sanitize_device_name "$(cat "$DEVICE_NAME_FILE")")
+    fi
+    if [[ -z "$DEVICE_NAME" ]]; then
+        if [[ ! -t 0 ]]; then
+            die "cannot determine a device name non-interactively; pass --device-name <name>"
+        fi
+        local suggestion
+        suggestion=$(edl_device_name)
+        [[ -n "$suggestion" ]] || suggestion="$BOARD_TOKEN"
+        suggestion=$(sanitize_device_name "$suggestion")
+        [[ -n "$suggestion" ]] || suggestion="device"
+        local entered
+        while true; do
+            read -r -p "Enter a unique name for THIS device (used to name the dump) [$suggestion]: " entered
+            entered=$(sanitize_device_name "${entered:-$suggestion}")
+            if [[ -n "$entered" ]]; then DEVICE_NAME="$entered"; break; fi
+            echo "[!] Name cannot be empty - try again."
+        done
+    fi
+    printf '%s\n' "$DEVICE_NAME" > "$DEVICE_NAME_FILE"
+}
+
+# Dump the ENTIRE device so the user has a complete image they can restore if a
+# flash goes wrong - far more than the 7 radio partitions backup_radio() saves
+# during migrate. The dump is NAMED AFTER THE DEVICE so a dump from one unit is
+# never mistaken for another's. Two methods:
+#   full       -> edl rf  ./<device>-dump.bin  (one raw image of the whole flash)
+#   partitions -> edl rl  ./<device>-dump/     (one .bin per partition)
+do_backup() {
+    require_cmd edl
+    resolve_device_name_for_dump
+
+    local mode="$DUMP_MODE"
+    if [[ -z "$mode" ]]; then
+        if [[ -t 0 ]]; then
+            echo
+            echo "=== Full device dump (EDL) - device: $DEVICE_NAME ==="
+            echo "  Back up the ENTIRE device. Choose a method:"
+            echo "    1) Full raw image  (edl rf -> ./$DEVICE_NAME-dump.bin)  - one file; restore with: edl wf $DEVICE_NAME-dump.bin"
+            echo "    2) Partition-wise  (edl rl -> ./$DEVICE_NAME-dump/)      - one .bin per partition; restore one with: edl w <part> $DEVICE_NAME-dump/<part>.bin"
+            local reply
+            read -r -p "Select [1/2] (default 2): " reply
+            case "$reply" in
+                1) mode="full" ;;
+                *) mode="partitions" ;;
+            esac
+        else
+            mode="partitions"
+            echo "[*] Non-interactive: defaulting to partition-wise dump (edl rl)."
+        fi
+    fi
+
+    case "$mode" in
+        full)
+            local out="$DEVICE_NAME-dump.bin"
+            echo
+            echo "=== Full device dump: whole flash -> ./$out (edl rf) ==="
+            echo "    NOTE: this is the entire eMMC and can be several GB. Be patient."
+            edl rf "$out" || die "edl rf (full dump) failed"
+            echo "[+] Dump complete: $(du -h "$out" 2>/dev/null | cut -f1) written to ./$out"
+            echo "[!] IMPORTANT: copy ./$out somewhere safe before flashing."
+            echo "    To restore the whole device later: edl wf $out"
+            ;;
+        partitions|*)
+            DUMP_DIR="${DUMP_DIR:-${DEVICE_NAME}-dump}"
+            mkdir -p "$DUMP_DIR"
+            echo
+            echo "=== Full device dump: all partitions -> ./$DUMP_DIR/ (edl rl) ==="
+            edl rl "$DUMP_DIR" || die "edl rl (full dump) failed"
+            echo "[+] Dump complete: $(ls -1 "$DUMP_DIR" 2>/dev/null | grep -c .) partitions in ./$DUMP_DIR/"
+            echo "[!] IMPORTANT: copy ./$DUMP_DIR/ somewhere safe before flashing."
+            echo "    To restore one partition later: edl w <part> $DUMP_DIR/<part>.bin"
+            echo "    To restore everything later:        edl wl $DUMP_DIR"
+            ;;
+    esac
+}
+
+# Warn (and, unless --yes, block) before any destructive operation if the user
+# has not made a full device dump for THIS device yet. backup_radio() inside
+# do_migrate saves the 7 radio partitions, but a full dump (flash.sh --mode
+# backup) is what lets a botched flash be fully recovered - and the user must
+# keep a COPY of it. The check is keyed on the device name so another unit's
+# dump is never accepted as this one's backup.
+encourage_backup() {
+    local name="$DEVICE_NAME"
+    if [[ -z "$name" && -s "$DEVICE_NAME_FILE" ]]; then
+        name=$(sanitize_device_name "$(cat "$DEVICE_NAME_FILE")")
+    fi
+
+    if [[ -n "$name" ]]; then
+        if [[ -s "${name}-dump.bin" ]] || { [[ -d "${name}-dump" ]] && [[ -n "$(ls -A "${name}-dump" 2>/dev/null)" ]]; }; then
+            echo "[+] Full dump for '$name' found (./${name}-dump.bin or ./${name}-dump/) - good."
+            return 0
+        fi
+        echo
+        echo "!!! BACKUP RECOMMENDED BEFORE FLASHING !!!"
+        echo "    No dump found for this device ('$name')."
+        echo "    Make one first:   flash.sh --mode backup --device-name $name"
+        if [[ "$ASSUME_YES" == true ]]; then
+            echo "[!] --yes set: continuing without a dump for '$name' (not recommended)."
+            return 0
+        fi
+        local reply
+        read -r -p "Continue WITHOUT a full backup for '$name'? (y/N): " reply
+        [[ "$reply" =~ ^[Yy]$ ]] || { echo "[!] Aborted - make a backup first."; exit 0; }
+        return 0
+    fi
+
+    # No device name known: any dump present may belong to ANOTHER unit.
+    local others
+    others=$(ls -1d -- *-dump.bin *-dump/ 2>/dev/null || true)
+    if [[ -n "$others" ]]; then
+        echo
+        echo "[!] Found dump(s) but no device name is set to match them against:"
+        printf '      %s\n' $others
+        echo "    These may belong to ANOTHER device. Pass --device-name <name> to"
+        echo "    match this unit, or re-run --mode backup to name a fresh dump."
+        if [[ "$ASSUME_YES" == true ]]; then
+            echo "[!] --yes set: continuing without a verified backup (not recommended)."
+            return 0
+        fi
+        local reply
+        read -r -p "Continue WITHOUT a verified backup for this device? (y/N): " reply
+        [[ "$reply" =~ ^[Yy]$ ]] || { echo "[!] Aborted - make a backup first."; exit 0; }
+        return 0
+    fi
+
+    echo
+    echo "!!! BACKUP RECOMMENDED BEFORE FLASHING !!!"
+    echo "    Flashing can be destructive. A full device dump lets you restore"
+    echo "    the original firmware if anything goes wrong."
+    echo "    Make one now:   flash.sh --mode backup   (it will ask you to name this device)"
+    if [[ "$ASSUME_YES" == true ]]; then
+        echo "[!] --yes set: continuing without a full dump (not recommended)."
+        return 0
+    fi
+    local reply
+    read -r -p "Continue WITHOUT a full backup? (y/N): " reply
+    [[ "$reply" =~ ^[Yy]$ ]] || { echo "[!] Aborted - make a backup first."; exit 0; }
+}
+
+# Flash the new GPT via raw sector writes first, so all subsequent flashes use
+# the correct partition offsets from the OpenWrt GPT.
+# gpt_both0.bin layout: [34 sectors primary] [32 sectors backup entries] [1 sector backup header]
+flash_gpt() {
+    echo
+    echo "=== Flashing GPT (EDL) ==="
+    gpt_tmp="$(mktemp -d)"
+    dd if="$gpt_path" bs=512 count=34         of="${gpt_tmp}/primary.bin"        2>/dev/null
+    dd if="$gpt_path" bs=512 skip=34 count=32 of="${gpt_tmp}/backup_entries.bin" 2>/dev/null
+    dd if="$gpt_path" bs=512 skip=66 count=1  of="${gpt_tmp}/backup_header.bin"  2>/dev/null
+    edl ws 0                      "${gpt_tmp}/primary.bin"        || die "flashing primary GPT"
+    edl ws $((TOT_SECTORS - 33)) "${gpt_tmp}/backup_entries.bin" || die "flashing GPT backup entries"
+    edl ws $((TOT_SECTORS - 1))  "${gpt_tmp}/backup_header.bin"  || die "flashing GPT backup header"
+
+    # Those are raw sector writes: they do not say whether the medium accepted
+    # them, and a rejected backup write is what left a unit in EDL in #71.
+    # Read the table back before anything else depends on it.
+    local after dev_after
+    after="$(edl printgpt 2>&1)" || die "cannot re-read the GPT after flashing it"
+    if ! grep -qw rootfs <<<"$after"; then
+        die "the GPT at sector 0 does not list rootfs after the write - the table
+    did not land. The device is unchanged at this point; do not continue."
+    fi
+    dev_after=$(printf '%s\n' "$after" | sed -n 's/.*sectors:\(0x[0-9A-Fa-f][0-9A-Fa-f]*\).*/\1/p' | tail -n 1)
+    if [ -n "$dev_after" ] && (( dev_after < TOT_SECTORS )); then
+        die "the medium reports $((dev_after)) sectors, fewer than the $TOT_SECTORS
+    the table needs - the backup header is past the end of the medium."
+    fi
+}
+
+flash_bootloader() {
+    echo
+    echo "=== Flashing Bootloader (EDL) ==="
+    edl w aboot "$firmware_dir/aboot.mbn" || die "flashing aboot"
+    edl w hyp   "$firmware_dir/hyp.mbn"   || die "flashing hyp"
+    edl w rpm   "$firmware_dir/rpm.mbn"   || die "flashing rpm"
+    edl w sbl1  "$firmware_dir/sbl1.mbn"  || die "flashing sbl1"
+    edl w tz    "$firmware_dir/tz.mbn"    || die "flashing tz"
+}
+
+flash_boot_rootfs() {
+    echo
+    echo "=== Flashing OpenWrt images (EDL) ==="
+    edl w boot   "$boot_path"   || die "flashing boot"
+    edl w rootfs "$rootfs_path" || die "flashing rootfs"
+}
+
+# Boards whose GPT carries the gated 'misc' + 'recovery' partitions (mf800b,
+# mifib-v12) get their rescue image flashed and their misc scratch partition
+# zeroed. Both lookups use $GPT_DUMP, which after migrate's flash_gpt has been
+# re-read against the NEW layout (the pre-migrate dump is the Android GPT,
+# which also has a 'recovery' partition - at different offsets).
+zero_misc() {
+    local off_hex zeros
+    off_hex="$(gpt_field misc Offset)"
+    if [[ -z "$off_hex" ]]; then
+        echo "[!] No misc partition - skipping zeroing"
+        return 0
+    fi
+    echo "[*] Zeroing misc partition (Android bootloader-command scratch)..."
+    zeros="$(mktemp)"
+    dd if=/dev/zero of="$zeros" bs=512 count=2048 status=none \
+        || die "creating zero image for misc"
+    edl ws $(( 0x$off_hex / 512 )) "$zeros" || die "zeroing misc"
+    rm -f "$zeros"
+    echo "[+] misc zeroed"
+}
+
+flash_recovery() {
+    local required="${1:-}"
+    echo
+    echo "=== Flashing recovery (EDL) ==="
+    if ! grep -qw recovery <<<"$GPT_DUMP"; then
+        echo "[!] No recovery partition - nothing to flash"
+        return 0
+    fi
+    if [[ -z "$recovery_path" ]]; then
+        if [[ "$required" == "required" ]]; then
+            die "this image's GPT has a 'recovery' partition but no recovery
+    image was found in the current directory (pattern: *recovery*.img).
+    Get recovery-<board>.img from the release and re-run the script."
+        fi
+        echo "[!] WARNING: recovery partition present but no *recovery*.img
+    found in the current directory - the rescue image was NOT updated."
+        return 0
+    fi
+    echo "[*] Flashing $(basename "$recovery_path")..."
+    edl w recovery "$recovery_path" || die "flashing recovery"
+    echo "[+] recovery flashed"
+}
+
+# The firehose loader this device hands out (fhprg_peek.bin) does NOT implement
+# the erase op: "edl e" / "edl ep" make the target reply "No storage drive
+# number", perform NO write, and yet edl still prints "Erased ..." and exits 0.
+# So the overlay is wiped with a raw zero-write ("edl ws") instead, which this
+# loader does support, and the result is verified by reading the superblock back.
+gpt_field() {  # $1=partition-name  $2=Offset|Length  -> hex value (no 0x)
+    sed -n "s/^$1:[[:space:]]*.*$2 0x\([0-9a-fA-F]*\),.*/\1/p" <<<"$GPT_DUMP" | head -n 1
+}
+
+wipe_rootfs_data() {
+    local off_hex start count
+    # The GPT may have just been rewritten by flash_gpt (migrate mode), so
+    # re-read it instead of trusting the pre-flash dump in $GPT_DUMP: on an
+    # Android -> OpenWrt migration that dump is the *Android* GPT, which has
+    # no rootfs_data at all.  If rootfs_data is genuinely absent there is
+    # nothing to wipe - a fresh one is created and formatted on first boot.
+    GPT_DUMP="$(edl printgpt 2>&1)" || true
+    off_hex="$(gpt_field rootfs_data Offset)"
+    if [[ -z "$off_hex" ]]; then
+        echo "[!] rootfs_data not present in the device GPT; skipping overlay wipe"
+        return 0
+    fi
+    start=$(( 0x$off_hex / 512 ))
+    count="$ROOTFS_DATA_WIPE_SECTORS"
+    echo "[*] Wiping rootfs_data superblock (${count} sectors)..."
+
+    local zeros
+    zeros="$(mktemp)"
+    dd if=/dev/zero of="$zeros" bs=512 count="$count" status=none \
+        || die "creating zero image for the wipe"
+    edl ws "$start" "$zeros" || die "wiping rootfs_data"
+    rm -f "$zeros"
+
+    # Verify: the ext superblock magic lives at byte 1080 (sector 2, byte 56).
+    # If it is still there the wipe silently did nothing - refuse to continue.
+    local sb
+    sb="$(mktemp)"
+    if edl rs $(( start + 2 )) 1 "$sb" >/dev/null 2>&1 && [[ -s "$sb" ]]; then
+        if od -An -tx1 -j 56 -N 2 "$sb" | grep -q "53 ef"; then
+            rm -f "$sb"
+            die "rootfs_data superblock is still present after the wipe - refusing to continue"
+        fi
+    fi
+    rm -f "$sb"
+    echo "[+] rootfs_data wiped and verified"
+}
+
+do_migrate() {
+    detect_images_migrate
+    encourage_backup
+    extract_firmware
+    verify_mbn
+    confirm_migrate
+
+    backup_radio
+    flash_gpt
+    # The GPT was just rewritten: re-read it so all partition-name lookups
+    # below (misc zeroing, recovery flash, rootfs_data wipe) resolve against
+    # the NEW layout, not the pre-flash (Android) dump.
+    GPT_DUMP="$(edl printgpt 2>&1)" || die "re-reading the GPT after repartition"
+    zero_misc
+    flash_bootloader
+    # Restore the device-unique radio/calibration partitions BEFORE writing the
+    # OpenWrt boot/rootfs images.  These blobs (modem firmware, NV/EFS, fsg, ...)
+    # are what make the modem work, so they are put back first: if a restore fails
+    # we abort while the boot/rootfs partitions still hold their previous (working)
+    # content, and the large boot/rootfs writes can never leave the device with a
+    # half-restored radio (modem offline / NV missing).
+    restore_radio
+    flash_boot_rootfs
+    flash_recovery required
+    wipe_rootfs_data
+
+    echo
+    echo "[+] Flash completed successfully"
+    echo "[*] Rebooting..."
+    edl reset || die "resetting device"
+}
+
+do_update() {
+    detect_images_update
+    encourage_backup
+    prompt_config
+    confirm_update
+
+    flash_boot_rootfs
+    flash_recovery
+    if [[ "$ERASE_CONFIG" == "erase" ]]; then
+        wipe_rootfs_data
+    fi
+
+    echo
+    echo "[+] Update completed successfully"
+    echo "[*] Rebooting..."
+    edl reset || die "resetting device"
+}
+
+# Enable the rescue system on a board that is ALREADY running OpenWrt.
+# Nothing the boot path needs moves: boot (p13), rootfs (p14) and the START of
+# rootfs_data are at identical offsets in the gated and ungated layouts - only
+# the tail of rootfs_data is carved into misc + recovery.  So this mode rewrites
+# the GPT and adds those two partitions, and leaves boot/rootfs/bootloader and
+# the radio partitions completely alone.
+do_repartition() {
+    detect_images_repartition
+    encourage_backup
+    confirm_repartition
+
+    flash_gpt
+    # The GPT was just rewritten: re-read it so misc / recovery / rootfs_data
+    # resolve against the NEW layout.  The pre-flash dump describes the old one,
+    # whose rootfs_data runs ~17 MB past the new end.
+    GPT_DUMP="$(edl printgpt 2>&1)" || die "re-reading the GPT after repartition"
+    if ! grep -qw misc <<<"$GPT_DUMP" || ! grep -qw recovery <<<"$GPT_DUMP"; then
+        die "the device GPT has no misc/recovery after the rewrite - it did not
+    take effect. The device still boots normally; re-run the script."
+    fi
+    zero_misc
+    flash_recovery required
+    # Mandatory, not optional: the new rootfs_data is ~17 MB smaller than the
+    # filesystem currently on it, so ext4 would refuse to mount.  Zeroing the
+    # superblock makes preinit format a fresh one sized to the new partition.
+    wipe_rootfs_data
+
+    # boot/rootfs were deliberately left alone, so the running system may still
+    # predate the boot-count hook.  Say so here instead of letting the user
+    # discover it three boots later, when a healthy board drops into recovery.
+    echo
+    echo "[!] boot + rootfs were NOT touched.  If the installed image predates"
+    echo "    reboot-edl r4 it has no /etc/rc.d/S99recovery-bootcount, and the"
+    echo "    3-strike failover will send a healthy board to recovery every 3rd"
+    echo "    boot.  Run '--mode update' once to install the matching boot +"
+    echo "    rootfs (and make sure aboot carries the failover code)."
+
+    echo
+    echo "[+] Repartition completed successfully"
+    echo "[*] Rebooting..."
+    edl reset || die "resetting device"
+}
+
+main() {
+    parse_args "$@"
+
+    if [[ -z "$MODE" ]]; then
+        show_menu
+    fi
+
+    # Resolve before touching the device: a directory holding several boards'
+    # images must never reach the flashing stage.
+    resolve_board_token
+
+    check_edl
+
+    case "$MODE" in
+        migrate)     do_migrate ;;
+        update)      do_update ;;
+        repartition) do_repartition ;;
+        backup)      do_backup ;;
+    esac
+}
+
+# tests/flash-gpt sources this file to exercise select_gpt against a stub edl.
+if [ "${FLASH_LIB_ONLY:-0}" != "1" ]; then
+    main "$@"
+fi

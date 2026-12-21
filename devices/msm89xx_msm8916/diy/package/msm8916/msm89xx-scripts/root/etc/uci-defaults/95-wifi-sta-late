@@ -1,0 +1,27 @@
+#!/bin/sh
+# Add the netifd interface the late-STA service binds to.  It is declared here
+# rather than as a wifi-iface on purpose: see Docs/WiFi/WCN36XX_AP_STA_RE.md
+# (a wifi-iface makes netifd restart the phy, which crashes the WCNSS firmware).
+#
+# auto=0: the device only exists once wifi-sta-up creates it, so netifd must not
+# try to bring the interface up at boot.
+
+uci -q get network.stawan >/dev/null || {
+	uci set network.stawan=interface
+	uci set network.stawan.proto='dhcp'
+	uci set network.stawan.device='phy0-sta0'
+	# The station is a fallback uplink: it takes a default route and the
+	# upstream DNS, but with a metric so the modem keeps priority while it has
+	# a route of its own.  wifi-sta-up keeps these in step with the
+	# wifista.main uplink/route_metric options on every start.
+	uci set network.stawan.defaultroute='1'
+	uci set network.stawan.peerdns='1'
+	uci set network.stawan.metric='100'
+	uci set network.stawan.auto='0'
+	uci commit network
+}
+
+[ -x /etc/init.d/wifi-sta-late ] && /etc/init.d/wifi-sta-late enable
+[ -x /etc/init.d/uplink-manager ] && /etc/init.d/uplink-manager enable
+
+exit 0

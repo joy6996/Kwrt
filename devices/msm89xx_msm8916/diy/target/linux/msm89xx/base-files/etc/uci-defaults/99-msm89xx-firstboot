@@ -1,0 +1,92 @@
+#!/bin/sh
+
+#
+# MSM8916 first-boot configuration
+#
+
+###############################################################################
+# Configure ModemManager WAN interface
+###############################################################################
+
+uci -q batch << 'EOF'
+set network.modem=interface
+set network.modem.proto='modemmanager'
+set network.modem.device='qcom-soc'
+set network.modem.auth='none'
+set network.modem.apn='jionet'
+set network.modem.allowedmode='4g'
+set network.modem.preferredmode='none'
+set network.modem.ifname='wwan0'
+set network.modem.metric='50'
+EOF
+
+uci -q del_list firewall.@zone[1].network='modem' 2>/dev/null || true
+uci add_list firewall.@zone[1].network='modem'
+uci add_list firewall.@zone[1].device='phy0-sta0'
+
+# Device specific initialization
+
+###############################################################################
+# MSM8916 devices do not expose an eth0 interface.
+###############################################################################
+
+uci -q del_list network.@device[0].ports='eth0' 2>/dev/null || true
+uci -q del_list network.@device[0].ports='usb0' 2>/dev/null || true
+uci add_list network.@device[0].ports='usb0'
+
+# BOARDS: all - bridge_empty is not set here: uci-usb-gadget sets it on the
+# bridge's device section when the gadget comes up, because every board has the
+# same S20/S99 race (usb0 is the bridge's only port).  A board that never runs
+# the gadget keeps the plain bridge.
+
+sed -i \
+    's/"device": "eth0"/"device": "br-lan"/g' \
+    /etc/board.json
+
+###############################################################################
+# Configure LAN IP Subnet (192.168.8.1 to prevent home Wi-Fi 192.168.1.x conflict)
+###############################################################################
+
+uci -q batch << 'EOF'
+set network.lan.ipaddr='192.168.8.1'
+set network.lan.netmask='255.255.255.0'
+EOF
+
+###############################################################################
+# Configure USB Gadget (CDC NCM Ethernet)
+###############################################################################
+
+uci -q batch << 'EOF'
+set usbgadget.usb=device
+set usbgadget.usb.enabled='1'
+set usbgadget.usb.gadget_name='g1'
+set usbgadget.usb.vendor_id='0x1d6b'
+set usbgadget.usb.product_id='0x0104'
+set usbgadget.usb.device_version='0x0100'
+set usbgadget.usb.manufacturer='Linux'
+set usbgadget.usb.product='USB Gadget'
+set usbgadget.ncm=function
+set usbgadget.ncm.enabled='1'
+set usbgadget.ncm.description='CDC NCM ethernet (Best Performance)'
+set usbgadget.acm=function
+set usbgadget.acm.enabled='1'
+set usbgadget.acm.description='Serial console'
+set usbgadget.acm.shell='1'
+EOF
+
+###############################################################################
+# Per-board hostname
+#
+# Every board would otherwise be called "OpenWrt", which makes it impossible
+# to tell several boards apart on the network.  board_name is the first DT
+# compatible string (e.g. "hmuf02v5,250605v0s"); keep the model part only.
+###############################################################################
+
+BOARD="$(cut -d, -f1 /tmp/sysinfo/board_name 2>/dev/null)"
+[ -n "$BOARD" ] && uci set system.@system[0].hostname="$BOARD"
+
+uci commit
+
+[ -x /etc/init.d/umount-overlay ] && /etc/init.d/umount-overlay enable
+
+exit 0

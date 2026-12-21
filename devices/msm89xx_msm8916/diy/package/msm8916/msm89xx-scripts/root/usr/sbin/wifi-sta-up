@@ -1,0 +1,1163 @@
+#!/bin/sh
+# Late STA bring-up for concurrent AP+STA on wcn36xx.
+#
+# Usage: wifi-sta-up sta   -- wait for the AP, create the STA vif, run
+#                              wpa_supplicant in the FOREGROUND (procd respawns)
+#        wifi-sta-up dhcp  -- wait for the STA to associate, run udhcpc in the
+#                              FOREGROUND (procd respawns)
+#
+# Why not a wifi-iface: netifd's wifi script restarts the phy whenever the
+# wireless config changes -- and a phy restart with a managed iface present
+# crashes the WCNSS firmware (boot_exception_c_handlers.c:108, Data Abort at
+# 0x8b6b301c).  Adding the vif with "iw" against an already-beaconing AP is the
+# path that was verified working (AP serving a phone while the STA was
+# associated to another AP, both carrying traffic).
+#
+# Why not netifd for the netdev either: netifd has no device object for a vif it
+# did not create, so "option device 'phy0-sta0'" fails with NO_DEVICE.  udhcpc
+# is run directly instead, with a handler that does not install a default route
+# (the LTE link must stay the default).
+
+. /lib/functions.sh
+
+MODE="${1:-sta}"
+
+config_load wifista || exit 0
+config_get_bool enabled main enabled 0
+# "status" is also useful while disabled (the page shows the state either way).
+if [ "$MODE" != "status" ] && [ "$enabled" != 1 ]; then
+	exit 0
+fi
+
+config_get macaddr main macaddr
+config_get_bool dhcp main dhcp 1
+config_get timeout_s main wait_ap_timeout 60
+config_get radio main radio radio0
+config_get recover_after main recover_after 60
+config_get scan_probe_after main scan_probe_after 8
+config_get poll_up main poll_up 8
+config_get poll_down main poll_down 5
+config_get startup_grace main startup_grace 30
+config_get hostname main hostname
+config_get_bool uplink main uplink 1
+config_get route_metric main route_metric 100
+config_get key_mgmt main key_mgmt
+config_get_bool probe_tx_recovery main probe_tx_recovery 1
+config_get probe_tx_interval main probe_tx_interval 60
+
+# AKM for saved networks that have a password.  Empty means "decide from
+# the scan" (see net_akm): SAE when the AP offers it, WPA2 otherwise.
+# Setting it pins one answer for every network -- the escape hatch for an
+# AP that misbehaves.  A typo must not reach the conf: an unknown token
+# makes the whole key_mgmt line a parse error and leaves the station
+# silently unassociated, so anything unrecognised falls back to auto.
+case "$key_mgmt" in
+	"WPA-PSK"|"WPA-PSK SAE"|"SAE") ;;
+	*) key_mgmt="" ;;
+esac
+
+# ---- saved networks ----------------------------------------------------
+# Any number of networks can be saved as wifista.ap sections.  The generated
+# wpa_supplicant.conf gets one network block per enabled profile and
+# wpa_supplicant picks whichever is in range, moving on to the next when a
+# password is rejected (reported to the user, see wifi-sta-wpa-event).
+# A single legacy wifista.main.ssid/key pair still works: it is used when no
+# ap section exists (the LuCI page migrates it on first save).
+#
+# The three lists are parallel, newline-terminated, 1-based indexed.
+PROFILE_SSID=""
+PROFILE_KEY=""
+PROFILE_OFF=""
+
+add_profile() {
+	PROFILE_SSID="${PROFILE_SSID}$1
+"
+	PROFILE_KEY="${PROFILE_KEY}$2
+"
+	PROFILE_OFF="${PROFILE_OFF}$3
+"
+}
+
+profile_load() {
+	local ssid key disabled
+	config_get ssid "$1" ssid
+	config_get key "$1" key
+	config_get_bool disabled "$1" disabled 0
+	[ -n "$ssid" ] || return 0
+	add_profile "$ssid" "$key" "$disabled"
+}
+config_foreach profile_load ap
+
+# Legacy single-network fallback.
+if [ -z "$PROFILE_SSID" ]; then
+	config_get ssid main ssid
+	config_get key main key
+	[ -n "$ssid" ] && add_profile "$ssid" "$key" 0
+fi
+
+# profile_field <list> <index>
+profile_field() {
+	printf '%s' "$1" | sed -n "$2p"
+}
+
+PROFILE_COUNT=$(printf '%s' "$PROFILE_SSID" | grep -c .)
+PROFILE_ENABLED=0
+ssid=""
+_i=1
+while [ "$_i" -le "$PROFILE_COUNT" ]; do
+	_s="$(profile_field "$PROFILE_SSID" "$_i")"
+	_o="$(profile_field "$PROFILE_OFF" "$_i")"
+	if [ "$_o" != "1" ]; then
+		PROFILE_ENABLED=$((PROFILE_ENABLED + 1))
+		[ -n "$ssid" ] || ssid="$_s"
+	fi
+	_i=$((_i + 1))
+done
+
+# Escape a value for a quoted string in wpa_supplicant.conf.
+conf_escape() {
+	printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+# A UCI field the user cleared ("") would make the arithmetic tests below fail
+# with "bad number"; fall back to the default in that case.
+case "$recover_after" in ''|*[!0-9]*) recover_after=60 ;; esac
+case "$timeout_s" in ''|*[!0-9]*) timeout_s=60 ;; esac
+# The wedge check probes the scan at this many seconds of downtime, well before
+# recover_after, because a refused scan is a specific signal and the probe is
+# read-only.  It must not exceed recover_after (the channel check reuses the
+# scan result and needs one to have run).  Keep it == poll_up so the probe fires
+# on the FIRST poll after a drop; if it is larger the threshold is only reached
+# after several polls and recovery is slower.  Raise both together to give a
+# normal reconnect more time before the first probe (fewer false reloads):
+# 8 s survives a slow re-association, 5 s is the aggressive end.
+case "$scan_probe_after" in ''|*[!0-9]*) scan_probe_after=8 ;; esac
+[ "$scan_probe_after" -le "$recover_after" ] || scan_probe_after=$recover_after
+# Watchdog poll interval.  poll_up is the idle/connected poll; it is also the
+# first probe delay, so it doubles as the margin a normal reconnect gets before
+# the watchdog decides the scan is wedged (see scan_probe_after above).
+# poll_down is used while CONFIRMING a refused scan so the driver reload happens
+# within seconds.  A clean-but-down link stays on poll_up, so an upstream that
+# is merely absent does not trigger a scan every few seconds forever.
+case "$poll_up" in ''|*[!0-9]*) poll_up=8 ;; esac
+[ "$poll_up" -ge 1 ] || poll_up=8
+case "$poll_down" in ''|*[!0-9]*) poll_down=5 ;; esac
+[ "$poll_down" -ge 1 ] || poll_down=5
+# No wedge probe for this many seconds after the STA vif appears.  A fresh vif
+# makes wpa_supplicant run its own first scan, and a probe colliding with it
+# looks exactly like a wedge (-EBUSY).  A healthy association here takes ~13 s,
+# so this must stay well above that; it costs nothing in the steady state,
+# where the vif is already up and only the link drops.
+case "$startup_grace" in ''|*[!0-9]*) startup_grace=30 ;; esac
+# Active on-channel probe-TX cadence while the link is associated.  Scanning
+# briefly takes the one radio off whatever it is doing, so probing every poll
+# would cost more throughput than the stall it prevents; 60 s is slow enough
+# to be free and fast enough to catch the ~60 s post-boot degradation window.
+# Floor of 10 s keeps a typo from turning the radio into a perpetual scanner.
+case "$probe_tx_interval" in ''|*[!0-9]*) probe_tx_interval=60 ;; esac
+[ "$probe_tx_interval" -ge 10 ] || probe_tx_interval=60
+
+# A refused scan means the scan is parked in the driver; the ONLY cure is a
+# driver reload (rmmod/modprobe) -- recycle_sta cannot clear a parked scan_req,
+# so we no longer recycle first.  This many CONSECUTIVE refusals (one poll
+# apart, ~15 s) confirm the wedge and reload.  A single refusal can also be
+# wpa_supplicant's own in-progress scan (-EBUSY, but transient), so keep >= 2
+# unless you accept occasional false reloads; 1 = reload on the first refusal.
+RESTART_AFTER=2
+
+# A station that stays down while its upstream is visible ON THE SAME CHANNEL is
+# a stuck supplicant, not a missing signal: auth_failures and the
+# SSID-TEMP-DISABLED timer live in the process, so only a new process clears the
+# backoff.  Restart the supplicant this many times (one recover_after apart) and
+# then escalate to the driver reload.  A rejected password is never restarted
+# against -- the flag wifi-sta-wpa-event keeps tells us, and no restart can fix
+# a wrong key.
+SUPPLICANT_MAX=3
+
+# A 4-way handshake that times out is a different wedge from the ones above:
+# the association succeeds, so the scan is clean, the upstream is on our
+# channel and every other signal reads healthy -- yet the link can never carry
+# data because the firmware kept the previous BSS/key.  Nothing above the
+# driver can clear that, so escalate straight to the reload after this many
+# timeouts instead of walking the supplicant-restart ladder.  Measured
+# 2026-11-05: 29 timeouts over 9 min, then a clean lease 1 s after the reload.
+HANDSHAKE_MAX=3
+
+# A radio restart costs the whole radio (the AP drops, clients re-associate), so
+# a restart that does not clear the refusal must not be repeated on a loop: the
+# file holds "<attempts> <epoch of the last attempt>" and each further attempt
+# waits longer.  It is removed as soon as the station associates again.
+RADIO_STATE=/var/run/wifi-sta-radio
+
+# Minimum gap before attempt N (1-based): none, 5 min, 15 min, 30 min, then 1 h.
+radio_wait() {
+	case "$1" in
+	1) echo 0 ;;
+	2) echo 300 ;;
+	3) echo 900 ;;
+	4) echo 1800 ;;
+	*) echo 3600 ;;
+	esac
+}
+
+# Read the attempt counter.  Sets RADIO_N (the attempt about to be made) and
+# RADIO_WAIT (seconds still to wait before it is allowed; 0 = go now).
+radio_budget() {
+	local n=0 t=0 now gap
+	RADIO_N=1
+	RADIO_WAIT=0
+	if [ -f "$RADIO_STATE" ]; then
+		read -r n t < "$RADIO_STATE" 2>/dev/null
+	fi
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
+	case "$t" in ''|*[!0-9]*) t=0 ;; esac
+	RADIO_N=$((n + 1))
+	gap=$(radio_wait "$RADIO_N")
+	now=$(date +%s)
+	RADIO_WAIT=$((t + gap - now))
+	[ "$RADIO_WAIT" -ge 0 ] || RADIO_WAIT=0
+	return 0
+}
+
+# Record the attempt before making it, so a crash or a reboot during the
+# restart cannot reset the ladder.
+radio_spent() {
+	printf '%s %s\n' "$RADIO_N" "$(date +%s)" > "$RADIO_STATE"
+}
+
+# Is this SSID flagged as having had its password rejected?  The flag is kept
+# by wifi-sta-wpa-event from the supplicant's CTRL-EVENT-SSID-TEMP-DISABLED.
+wrong_key() {
+	[ -n "$1" ] || return 1
+	[ -f /var/run/wifi-sta-wrongkey ] &&
+		grep -qxF "$1" /var/run/wifi-sta-wrongkey 2>/dev/null
+}
+
+# Consecutive "upstream visible on our own channel, still no link" passes.
+# Kept in a file rather than a shell variable because the action it triggers
+# (a supplicant restart) deletes and re-creates the vif, and the watchdog
+# resets its per-vif state whenever the vif name changes -- which it does on
+# the way back.  Cleared on connect, on a channel mismatch, and whenever the
+# upstream is not in the scan.
+NOJOIN_STATE=/var/run/wifi-sta-nojoin
+
+nojoin_get() {
+	local n=0
+	[ -f "$NOJOIN_STATE" ] && read -r n < "$NOJOIN_STATE" 2>/dev/null
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
+	echo "$n"
+}
+
+nojoin_set() {
+	printf '%s\n' "$1" > "$NOJOIN_STATE" 2>/dev/null
+}
+
+# Driver reloads triggered by the handshake-timeout path since boot.  A file
+# rather than a shell variable because the escalation exits the watchdog and
+# the respawned process has to keep adding to it.  /var/run like the rest of
+# the watchdog state: it is a diagnostic, and a reboot is a clean start.
+HS_COUNT=/var/run/wifi-sta-hs-escalations
+
+hs_count_get() {
+	local n=0
+	[ -f "$HS_COUNT" ] && read -r n < "$HS_COUNT" 2>/dev/null
+	case "$n" in ''|*[!0-9]*) n=0 ;; esac
+	echo "$n"
+}
+
+hs_count_inc() {
+	printf '%s\n' "$(( $(hs_count_get) + 1 ))" > "$HS_COUNT" 2>/dev/null
+}
+
+if [ "$MODE" = "dhcp" ] && [ "$dhcp" != 1 ]; then
+	exit 0
+fi
+
+find_ap() {
+	local i
+	for i in $(iw dev 2>/dev/null | awk '$1 == "Interface" { print $2 }'); do
+		[ "$(iw dev "$i" info 2>/dev/null | awk '/^[[:space:]]*type/ { print $2 }')" = "AP" ] && {
+			echo "$i"
+			return 0
+		}
+	done
+	return 1
+}
+
+find_sta() {
+	local i
+	# Prefer the vif this service creates; fall back to any managed vif.
+	for i in $(iw dev 2>/dev/null | awk '$1 == "Interface" { print $2 }'); do
+		case "$i" in
+		phy*-sta0) echo "$i"; return 0 ;;
+		esac
+	done
+	for i in $(iw dev 2>/dev/null | awk '$1 == "Interface" { print $2 }'); do
+		[ "$(iw dev "$i" info 2>/dev/null | awk '/^[[:space:]]*type/ { print $2 }')" = "managed" ] && {
+			echo "$i"
+			return 0
+		}
+	done
+	return 1
+}
+
+# "Connected" in `iw link` is set at association, i.e. BEFORE the 4-way
+# handshake.  A station whose handshake times out therefore looks up for the
+# ~4 s it takes to fail, which reset the down clock on every attempt and turned
+# a one-minute recovery into nine (measured 2026-11-05: 29 timeouts, 9 min of
+# outage).  wpa_state=COMPLETED is the first moment the link can carry data, so
+# that is what the down clock keys off.  When wpa_cli cannot answer (no socket
+# yet, or a supplicant that is not ours) fall back to `iw link` alone.
+sta_link_ok() {
+	local s="$1" st
+	[ -n "$s" ] || return 1
+	iw dev "$s" link 2>/dev/null | grep -q "^Connected" || return 1
+	st="$(timeout 3 wpa_cli -i "$s" status 2>/dev/null | sed -n 's/^wpa_state=//p')"
+	[ -z "$st" ] && return 0
+	[ "$st" = "COMPLETED" ]
+}
+
+ap_state() {
+	ubus call "hostapd.$1" get_status 2>/dev/null |
+		jsonfilter -e '@.status' 2>/dev/null
+}
+
+# Hostname announced to the upstream network.  Sent as DHCP option 12 when
+# dhcp=1, so the upstream DHCP server (and its DNS) can resolve this device by
+# name.  Empty config = the system hostname: system.@system[0].hostname, else
+# the kernel's, else a plain default.
+sta_hostname() {
+	local h
+	if [ -n "$hostname" ]; then
+		printf '%s' "$hostname"
+		return 0
+	fi
+	h="$(uci -q get system.@system[0].hostname 2>/dev/null)"
+	[ -n "$h" ] || h="$(cat /proc/sys/kernel/hostname 2>/dev/null)"
+	printf '%s' "${h:-OpenWrt}"
+}
+
+# Channel of the upstream BSS for a given SSID, parsed from scan output on stdin.
+scan_parse() {
+	local want="$1"
+	awk -v want="$want" '
+		/^BSS / { ssid = ""; ch = "" }
+		/^[[:space:]]*SSID: / {
+			ssid = $0
+			sub(/^[[:space:]]*SSID: /, "", ssid)
+		}
+		# iw prints "DS Parameter set: channel N" in the plain beacon block and
+		# "\t\t * primary channel: N" under HT operation -- match both.
+		/DS Parameter set:/ { ch = $NF }
+		/primary channel:/ { ch = $NF }
+		ssid == want && ch != "" { print ch; exit }
+	'
+}
+
+# Where scan_any_channel leaves the last good scan dump, so the AKM decision
+# below can look a saved network up without scanning again.
+SCAN_DUMP=/var/run/wifi-sta-scan
+
+# Read the AKM list and the PMF capability of the BSS for $1 from a scan dump
+# on stdin.  Prints "<akm> <mfp|nomfp>", or nothing when the BSS is not there.
+scan_akm() {
+	local want="$1"
+	awk -v want="$want" '
+		/^BSS / {
+			# Print at the end of the block, not when the AKM line is seen: the
+			# MFP-capable flag lives in the *Capabilities* line that follows it.
+			if (hit && akm != "") { print akm, (mfp ? "mfp" : "nomfp"); done = 1; exit }
+			ssid = ""; akm = ""; mfp = ""; hit = 0
+		}
+		/^[[:space:]]*SSID: / {
+			ssid = $0
+			sub(/^[[:space:]]*SSID: /, "", ssid)
+			if (ssid == want) hit = 1
+		}
+		/Authentication suites:/ {
+			akm = $0
+			sub(/.*Authentication suites:[[:space:]]*/, "", akm)
+		}
+		/MFP-capable/ { mfp = 1 }
+		END { if (!done && hit && akm != "") print akm, (mfp ? "mfp" : "nomfp") }
+	'
+}
+
+# Decide the AKM (and whether PMF is required) for one saved network.  Sets
+# NET_KEY_MGMT and NET_IEEE80211W.
+#
+# A list is not a retry ladder: the AP picks from the intersection, so a
+# WPA2-only router selects PSK and a WPA3 or transition router selects SAE on
+# the same association.  SAE requires PMF, and a transition AP rejects an
+# association that offers SAE without it -- measured on this bench: the phone
+# hotspot advertises "PSK SAE" + MFP-capable, and "WPA-PSK SAE" with
+# ieee80211w=0 authenticates and then never associates, while the same config
+# with ieee80211w=2 connects as SAE.  So SAE is offered exactly when the AP
+# advertises it, and PMF is required exactly when SAE is offered.
+#
+# wifista.main.key_mgmt overrides all of this when set.
+net_akm() {
+	local ssid="$1" akm=""
+	NET_KEY_MGMT=""
+	NET_IEEE80211W=""
+
+	if [ -n "$key_mgmt" ]; then
+		NET_KEY_MGMT="$key_mgmt"
+		case "$NET_KEY_MGMT" in *SAE*) NET_IEEE80211W=2 ;; esac
+		return 0
+	fi
+
+	[ -f "$SCAN_DUMP" ] && akm="$(scan_akm "$ssid" < "$SCAN_DUMP")"
+
+	case "$akm" in
+		*SAE*)
+			case "$akm" in
+				*PSK*) NET_KEY_MGMT="WPA-PSK SAE" ;;
+				*)     NET_KEY_MGMT="SAE" ;;
+			esac
+			NET_IEEE80211W=2
+			;;
+		*)
+			# PSK-only, enterprise, or the AP was not in the scan at
+			# bring-up: WPA2 is the safe answer.  The station re-runs
+			# this on the next recycle, so an AP that appears later is
+			# picked up then.
+			NET_KEY_MGMT="WPA-PSK"
+			;;
+	esac
+}
+
+# Read the channel the AP is actually beaconing on.
+ap_channel() {
+	iw dev "$1" info 2>/dev/null | awk '/^[[:space:]]*channel/ { print $2; exit }'
+}
+
+# A failed scan plus channel='auto' is a dead AP: hostapd's ACS needs a scan,
+# and when that fails the AP comes up with neither a channel nor an SSID, so
+# nothing on the radio works until the next boot.  Station Mode is what makes a
+# scan failure likely -- wcn36xx can lose one and then answer every later scan
+# with -EBUSY for the rest of the boot -- so while it is enabled the radio must
+# have a concrete channel.  Adopt the channel the AP is already beaconing on
+# when there is one (that costs nothing); otherwise pin 6 and restart the radio
+# so the AP can actually start.
+ensure_fixed_channel() {
+	local radio="$1" cur ap ch action=""
+
+	cur="$(uci -q get "wireless.${radio}.channel")"
+	[ "$cur" = "auto" ] || return 0
+
+	ap="$(find_ap)"
+	ch=""
+	[ -n "$ap" ] && ch="$(ap_channel "$ap")"
+	if [ -z "$ch" ]; then
+		ch=6
+		# An AP with no channel needs a reconfigure to pick the new one;
+		# no AP at all means the radio is down and needs a plain start.
+		if [ -n "$ap" ]; then action=reload; else action=up; fi
+	fi
+
+	logger -t wifi-sta "radio '$radio' had channel 'auto'; pinning it to $ch (a failed ACS scan would leave the AP with no channel at all)"
+	uci set "wireless.${radio}.channel=$ch"
+	uci commit wireless
+
+	# Nothing to restart when the AP is already beaconing on that channel.
+	[ "$action" = "reload" ] && wifi reload >/dev/null 2>&1
+	[ "$action" = "up" ] && wifi up >/dev/null 2>&1
+
+	return 0
+}
+
+# Channel of the first saved network that is visible in a scan on the STA vif.
+# Sets UP_CH and UP_SSID (empty when none is in range) and SCAN_REFUSED, which is
+# 1 when the kernel refused the scan outright rather than returning results.
+#
+# One scan for all profiles: a scan per saved SSID multiplied the load on the
+# radio by the number of networks, and every scan is a chance to wedge.
+scan_any_channel() {
+	local iface="$1" i s off ch out
+	UP_CH=""
+	UP_SSID=""
+	SCAN_REFUSED=0
+	out="$(iw dev "$iface" scan 2>&1)"
+	case "$out" in
+	*"Resource busy"*|*"(-16)"*)
+		# -EBUSY: a scan is parked in mac80211 and every later request is
+		# rejected.  Retrying cannot help -- only a driver reload clears it.
+		SCAN_REFUSED=1
+		return 1
+		;;
+	*"command failed"*)
+		return 1
+		;;
+	esac
+
+	# Keep the dump: net_akm() looks each saved network up in it to decide
+	# whether the AP takes SAE.  Written only for a scan that was not
+	# refused, so a wedged scan cannot overwrite a good one.
+	printf '%s\n' "$out" > "$SCAN_DUMP" 2>/dev/null
+	i=1
+	while [ "$i" -le "$PROFILE_COUNT" ]; do
+		s="$(profile_field "$PROFILE_SSID" "$i")"
+		off="$(profile_field "$PROFILE_OFF" "$i")"
+		if [ "$off" != "1" ] && [ -n "$s" ]; then
+			ch="$(printf '%s\n' "$out" | scan_parse "$s")"
+			if [ -n "$ch" ]; then
+				UP_CH="$ch"
+				UP_SSID="$s"
+				return 0
+			fi
+		fi
+		i=$((i + 1))
+	done
+	return 1
+}
+
+# wcn36xx hands every vif the same perm_addr, so a station created without an
+# explicit address ends up with the AP's own MAC and the kernel refuses to
+# bring it up ("No error information", nothing in dmesg).  Derive a stable,
+# distinct address from the AP's instead: the same one every boot, never the
+# AP's, and different on every unit because it is derived from the hardware.
+derive_sta_mac() {
+	local mac last
+	mac="$(cat "/sys/class/net/$1/address" 2>/dev/null)" || return 1
+	[ -n "$mac" ] || return 1
+	last=$((0x${mac##*:}))
+	printf '%s:%02x\n' "${mac%:*}" "$(((last + 1) % 256))"
+}
+
+bring_up_sta() {
+	# An enabled service with no saved network is a legitimate state: the
+	# operator saves the form first and picks the networks from a scan
+	# afterwards.  procd respawns us (threshold 0 = never give up), so a bare
+	# exit 1 turns into a 5-second log-spam loop -- back off for five minutes
+	# instead.  Saving a network restarts us immediately through the
+	# config.change trigger, so the wait never delays a working setup.
+	[ "$PROFILE_ENABLED" -ge 1 ] || {
+		logger -t wifi-sta "no saved network configured; station mode idle"
+		sleep 300
+		exit 1
+	}
+
+	# Never leave the radio on channel 'auto' while we are about to scan: if
+	# the scan is lost, ACS cannot run either and the AP never gets a channel.
+	ensure_fixed_channel "${radio:-radio0}"
+
+	# Wait for the AP to finish starting.  hostapd restarts the phy at boot, so
+	# the vif exists well before it is ENABLED; creating the STA in that window
+	# is exactly what we are avoiding.
+	local waited=0 ap="" phy sta_if conf
+	while [ "$waited" -lt "$timeout_s" ]; do
+		ap="$(find_ap)"
+		if [ -n "$ap" ] && [ "$(ap_state "$ap")" = "ENABLED" ]; then
+			break
+		fi
+		ap=""
+		sleep 1
+		waited=$((waited + 1))
+	done
+
+	[ -n "$ap" ] || {
+		logger -t wifi-sta "AP did not reach ENABLED in ${timeout_s}s; not starting STA"
+		exit 1
+	}
+
+	phy="$(iw dev "$ap" info 2>/dev/null | awk '/wiphy/ { print "phy" $2; exit }')"
+	[ -n "$phy" ] || { logger -t wifi-sta "cannot resolve phy for $ap"; exit 1; }
+
+	# Pin the name to phy0-sta0 regardless of the live phy index.  A driver
+	# reload renumbers the phy (phy0 -> phy1 ...), and a stable vif name keeps the
+	# firewall zone, the stawan network device and the wpa_cli -i phy0-sta0 in
+	# /etc/init.d/wifi-sta-late valid without anyone tracking the current index.
+	sta_if="phy0-sta0"
+
+	# A MAC of its own -- see derive_sta_mac.
+	sta_mac="$macaddr"
+	[ -n "$sta_mac" ] || sta_mac="$(derive_sta_mac "$ap")"
+
+	# A stale vif from a previous run must go, or "interface add" fails -EEXIST.
+	iw dev "$sta_if" del 2>/dev/null
+	if [ -n "$sta_mac" ]; then
+		iw phy "$phy" interface add "$sta_if" type managed addr "$sta_mac"
+	else
+		iw phy "$phy" interface add "$sta_if" type managed
+	fi || { logger -t wifi-sta "failed to create $sta_if"; exit 1; }
+	# A down netdev cannot scan (iw returns ENETDOWN) and mac80211 will not let
+	# it associate either; wpa_supplicant brings it up itself only later.
+	# Back off rather than let procd respawn us every 5 s: a vif that cannot be
+	# opened is a configuration fault, and hot-looping only churns the radio.
+	if ! ip link set "$sta_if" up 2>/dev/null; then
+		logger -t wifi-sta "cannot bring $sta_if up (MAC $sta_mac); retrying in 5 min"
+		iw dev "$sta_if" del 2>/dev/null
+		sleep 300
+		exit 1
+	fi
+
+	# ---- channel sync -------------------------------------------------
+	# One radio, one channel: the STA can only join an upstream that sits on
+	# the same channel as our AP (the driver refuses otherwise -- verified:
+	# "Authentication request to the driver failed" loop, no crash).  So scan
+	# for the saved networks now, and if the first one in range is elsewhere,
+	# move OUR AP -- with the STA vif deleted first, because a phy restart with
+	# a managed iface present is the firmware crash.
+	radio="${radio:-radio0}"
+	scan_any_channel "$sta_if"
+	up_ch="$UP_CH"
+	up_ssid="$UP_SSID"
+	ap_ch="$(ap_channel "$ap")"
+
+	if [ -n "$up_ch" ] && [ -n "$ap_ch" ] && [ "$up_ch" != "$ap_ch" ]; then
+		logger -t wifi-sta "upstream '$up_ssid' is on channel $up_ch, AP is on $ap_ch; moving the AP"
+		iw dev "$sta_if" del 2>/dev/null
+		uci set "wireless.${radio}.channel=$up_ch"
+		uci commit wireless
+		wifi reload >/dev/null 2>&1
+
+		# Wait for the AP to come back on the new channel before re-creating
+		# the STA vif.
+		w=0
+		while [ "$w" -lt 30 ]; do
+			ap="$(find_ap)"
+			[ -n "$ap" ] && [ "$(ap_channel "$ap")" = "$up_ch" ] &&
+				[ "$(ap_state "$ap")" = "ENABLED" ] && break
+			sleep 1
+			w=$((w + 1))
+		done
+		[ -n "$ap" ] || { logger -t wifi-sta "AP did not come back after channel change"; exit 1; }
+		logger -t wifi-sta "AP moved to channel $up_ch; re-creating $sta_if"
+
+			iw dev "$sta_if" del 2>/dev/null
+			if [ -n "$sta_mac" ]; then
+				iw phy "$phy" interface add "$sta_if" type managed addr "$sta_mac"
+			else
+				iw phy "$phy" interface add "$sta_if" type managed
+			fi || { logger -t wifi-sta "failed to re-create $sta_if"; exit 1; }
+			ip link set "$sta_if" up 2>/dev/null
+	elif [ -n "$up_ch" ]; then
+		logger -t wifi-sta "upstream '$up_ssid' on channel $up_ch matches the AP"
+	else
+		logger -t wifi-sta "WARNING: none of the $PROFILE_ENABLED saved network(s) seen in the scan; leaving the channel alone"
+	fi
+
+	conf="/var/run/wpa_supplicant-${sta_if}.conf"
+	# A fresh start: passwords may have changed, so stale "wrong password"
+	# flags from a previous run must not survive.
+	rm -f /var/run/wifi-sta-wrongkey
+	{
+		echo "ctrl_interface=/var/run/wpa_supplicant"
+		_i=1
+		while [ "$_i" -le "$PROFILE_COUNT" ]; do
+			_s="$(profile_field "$PROFILE_SSID" "$_i")"
+			_k="$(profile_field "$PROFILE_KEY" "$_i")"
+			_o="$(profile_field "$PROFILE_OFF" "$_i")"
+			if [ "$_o" != "1" ] && [ -n "$_s" ]; then
+				# A newline inside an SSID cannot be written as a quoted string;
+				# skip that profile rather than emit a broken conf.
+				if [ "$(printf '%s' "$_s" | wc -l)" != "0" ]; then
+					logger -t wifi-sta "skipping a saved network: newline in SSID"
+				else
+					echo "network={"
+					echo "	ssid=\"$(conf_escape "$_s")\""
+					# wpa_supplicant defaults key_mgmt to "WPA-PSK WPA-EAP" when it is absent,
+					# so every association request advertised an 802.1X AKM the upstream never
+					# offers, and an open network could never be joined at all: the supplicant
+					# builds an RSN IE and waits for a 4-way handshake that never comes.  The
+					# 802.1X half also makes wpas_auth_failed() add a random 0..10x delay to
+					# every retry, which stretched a 120 s temp-disable to ~220 s.  Say what we
+					# mean instead.
+					if [ -n "$_k" ]; then
+						echo "	psk=\"$(conf_escape "$_k")\""
+						# net_akm() reads the scan dump: SAE when the AP advertises it,
+						# WPA-PSK otherwise, and PMF required exactly when SAE is offered.
+						net_akm "$_s"
+						echo "	key_mgmt=$NET_KEY_MGMT"
+						[ -n "$NET_IEEE80211W" ] && echo "	ieee80211w=$NET_IEEE80211W"
+					else
+						echo "	key_mgmt=NONE"
+					fi
+					echo "}"
+				fi
+			fi
+			_i=$((_i + 1))
+		done
+	} > "$conf"
+	# A leftover socket makes wpa_supplicant exit with "ctrl_iface exists".
+	rm -f "/var/run/wpa_supplicant/${sta_if}"
+
+	logger -t wifi-sta "$sta_if created on $phy ($ap ENABLED after ${waited}s); $PROFILE_ENABLED saved network(s), primary '$ssid'"
+
+	exec wpa_supplicant -D nl80211 -i "$sta_if" -c "$conf"
+}
+
+# Bind the station vif to the wan firewall zone so LAN clients are masqueraded
+# out of it.  The actual default route + DNS are installed by wifi-sta-dhcp.sh
+# and refined by uplink-manager.  netifd must NOT own the vif: a managed
+# wifi-iface on this phy crashes the WCNSS firmware, and a plain interface with
+# auto=0 fails with NO_DEVICE anyway.  The zone binding is a pure nftables match
+# (list device 'phy0-sta0'), so it never touches the radio.
+apply_firewall() {
+	[ "$uplink" = 1 ] || return 0
+
+	local z
+	z="$(uci -q get firewall.@zone[1].name 2>/dev/null)"
+	[ "$z" = "wan" ] || return 0
+
+	uci -q get firewall.@zone[1].device 2>/dev/null | grep -q "phy0-sta0" && return 0
+
+	uci add_list firewall.@zone[1].device="phy0-sta0"
+	uci commit firewall
+	/etc/init.d/firewall reload
+	logger -t wifi-sta "uplink: bound phy0-sta0 to wan zone"
+}
+
+run_dhcp() {
+	local sta_if i=0
+	# The STA instance owns the vif; wait for it to exist and associate.
+	while [ "$i" -lt 90 ]; do
+		sta_if="$(find_sta)"
+		[ -n "$sta_if" ] && iw dev "$sta_if" link 2>/dev/null | grep -q "^Connected" && break
+		sta_if=""
+		sleep 1
+		i=$((i + 1))
+	done
+
+	[ -n "$sta_if" ] || { logger -t wifi-sta "dhcp: no associated STA vif after 90s"; exit 1; }
+
+	apply_firewall
+
+	if [ "$dhcp" != 1 ]; then
+		logger -t wifi-sta "dhcp: disabled for $sta_if"
+		while :; do sleep 3600; done
+	fi
+
+	# netifd cannot bind this vif (NO_DEVICE, and a managed iface crashes the
+	# firmware), so run udhcpc directly.  wifi-sta-dhcp.sh installs the address,
+	# the default route (metric 100) and the DNS; uplink-manager refines policy.
+	logger -t wifi-sta "dhcp: $sta_if associated after ${i}s; starting udhcpc (hostname '$(sta_hostname)')"
+	exec udhcpc -f -i "$sta_if" -p "/var/run/udhcpc-${sta_if}.pid" -s /usr/sbin/wifi-sta-dhcp.sh -x "hostname:$(sta_hostname)"
+}
+
+# Kill matching processes.  pgrep -f is used instead of pkill because busybox
+# pkill does not reliably support -f here.
+kill_matching() {
+	pgrep -f "$1" 2>/dev/null | while read -r p; do
+		[ "$p" != "$" ] && kill "$p" 2>/dev/null
+	done
+}
+
+# Tear the STA down and let procd bring it back.  Deleting the vif alone is NOT
+# enough: wpa_supplicant keeps running on the dead netdev (verified), so the
+# instance would never be respawned and would never re-create the vif.
+recycle_sta() {
+	local sta_if="$1"
+	[ -n "$sta_if" ] && iw dev "$sta_if" del 2>/dev/null
+	kill_matching "wpa_supplicant -D nl80211 -i ${sta_if:-phy}"
+	kill_matching "udhcpc -f -i ${sta_if:-phy}"
+	sleep 10
+}
+
+# The only cure for a scan parked in cfg80211/mac80211 is a full driver
+# unload + reload.  "wifi down; wifi up" is NOT enough: it never unregisters
+# the wiphy, so the stuck scan state survives (verified -- the scan was still
+# refused with -EBUSY after down/up, and only rmmod/modprobe cleared it).  A
+# reload renumbers the phy (phy0 -> phy1), but bring_up_sta pins the vif name
+# to phy0-sta0 so the firewall zone, the stawan device and wpa_cli -i phy0-sta0
+# stay valid; interfaces are discovered by regex, not by index.
+#
+# wifi-sta-guard brackets the reload so a managed vif is never up while the
+# driver is removed and re-probed (the WCNSS firmware aborts otherwise), and it
+# also stops this service -- including this watchdog -- so the sequence runs
+# detached.  netifd's own setup hook re-runs wifi-sta-guard up after wifi up.
+radio_restart() {
+	nohup setsid sh -c '
+		/usr/sbin/wifi-sta-guard down
+		wifi down >/dev/null 2>&1
+		sleep 1
+		rmmod wcn36xx 2>/dev/null
+		sleep 2
+		modprobe wcn36xx 2>/dev/null
+		sleep 3
+		i=0
+		while [ "$i" -lt 15 ]; do
+			iw dev 2>/dev/null | grep -qE "phy[0-9]+-ap0" && break
+			wifi up >/dev/null 2>&1
+			sleep 2
+			i=$((i + 1))
+		done
+	' </dev/null >/dev/null 2>&1 &
+}
+
+# ---- probe-TX recovery (issue #122) -----------------------------------
+# A WCN3620 link can slide into a TX-path stall while it still looks fully
+# associated: `iw link` says Connected, wpa_supplicant stays COMPLETED and
+# even the stats/recal debug nodes answer, yet no frames leave -- TX is pinned
+# at MCS0/6.5 Mbit/s, RTT climbs into seconds and loss is heavy.  Cold-boot
+# soaks showed the only lever that clears it is an ACTIVE on-channel scan:
+# the probe requests it puts on the air exercise the TX path and make rate
+# adaptation restart high.  A firmware reload does NOT clear it, so waiting
+# for the existing -EBUSY / supplicant ladders is too late -- those only fire
+# once the link is already down.  A periodic probe keeps the path alive in
+# the only window where the stall can be caught: while it still looks up.
+#
+# The scan is always detached.  When the firmware is wedged an `iw scan` can
+# sit in D state holding rtnl forever; running it inside this watchdog would
+# freeze every other "iw" caller on the box with it.  Its own session plus a
+# PID/epoch lock let the next poll see an in-flight (or hung) probe and skip.
+PROBE_LAST=/var/run/wifi-sta-probe-last   # epoch of the last launch
+PROBE_LOCK=/var/run/wifi-sta-probe-pid    # "<child pid> <launch epoch>"
+
+# Is one of our probes still on the air?  A lock older than 30 s is treated as
+# stale even if the PID still exists: the scan itself is wrapped in `timeout
+# 20`, so a longer-lived lock means a dead process was reused or the scan is
+# hung, and the wedge path below must be allowed to escalate.
+probe_inflight() {
+	local pid t now
+	[ -f "$PROBE_LOCK" ] || return 1
+	read -r pid t < "$PROBE_LOCK" 2>/dev/null
+	case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+	case "$t" in ''|*[!0-9]*) t=0 ;; esac
+	kill -0 "$pid" 2>/dev/null || return 1
+	now=$(date +%s)
+	[ $((now - t)) -le 30 ]
+}
+
+probe_tx() {
+	local reason="$1" now last iface mhz
+
+	[ "$probe_tx_recovery" = 1 ] || return 0
+	probe_inflight && return 0
+
+	now=$(date +%s)
+	last=0
+	[ -f "$PROBE_LAST" ] && read -r last < "$PROBE_LAST" 2>/dev/null
+	case "$last" in ''|*[!0-9]*) last=0 ;; esac
+	[ $((now - last)) -ge "$probe_tx_interval" ] || return 0
+
+	# One radio, two roles: an on-channel scan on the AP vif exercises the
+	# same TX path the STA uplink uses, so it recovers both.  Use a single
+	# frequency, not an all-channel sweep: ~0-3 s and no client kick (issue
+	# #122 r3).  Fall back to the STA vif when no AP is up.
+	iface="$(find_ap)"
+	[ -n "$iface" ] || iface="$(find_sta)"
+	[ -n "$iface" ] || return 0
+	# `iw` prints "channel 11 (2462 MHz)" -- scan freq wants the MHz value.
+	mhz="$(iw dev "$iface" info 2>/dev/null | awk '/^[[:space:]]*channel/ { gsub(/[()]/, "", $3); print $3; exit }')"
+	case "$mhz" in ''|*[!0-9]*) mhz="" ;; esac
+
+	printf '%s\n' "$now" > "$PROBE_LAST" 2>/dev/null
+	nohup setsid sh -c '
+		pidfile="$1"; iface="$2"; mhz="$3"; reason="$4"
+		echo "$$ $(date +%s)" > "$pidfile" 2>/dev/null
+		trap "rm -f \"$pidfile\"" EXIT INT TERM
+		if [ -n "$mhz" ]; then
+			timeout 20 iw dev "$iface" scan freq "$mhz" >/dev/null 2>&1
+		else
+			timeout 20 iw dev "$iface" scan >/dev/null 2>&1
+		fi
+		logger -t wifi-sta "probe-tx: on-channel scan on $iface finished ($reason)"
+	' sh "$PROBE_LOCK" "$iface" "$mhz" "$reason" </dev/null >/dev/null 2>&1 &
+	logger -t wifi-sta "probe-tx: active on-channel scan on $iface (${mhz:-auto} MHz, $reason)"
+	return 0
+}
+
+run_watchdog() {
+	local sta_if ap ap_ch up_ch down=0 miss=0 recycles=0 waits=0 poll=$poll_up
+	local last_sta="" vif_age=0 hs_last="" hs_streak=0 hs_now
+
+	while true; do
+		sleep "$poll"
+
+		sta_if="$(find_sta)"
+		# A vif that just appeared (first start, or a driver reload) restarts both
+		# clocks.  Downtime accumulated while no vif existed must not count as a
+		# wedge, and the startup_grace window below covers wpa_supplicant's own
+		# first scan.
+		if [ "$sta_if" != "$last_sta" ]; then
+			last_sta="$sta_if"
+			down=0
+			vif_age=0
+			recycles=0
+		fi
+		# vif_age advances whether the link is up or not, so the grace applies
+		# only to a vif that is still new -- not to every reconnect.
+		if [ -n "$sta_if" ]; then
+			vif_age=$((vif_age + poll))
+		fi
+		if sta_link_ok "$sta_if"; then
+			down=0
+			miss=0
+			hs_streak=0
+			# A working link ends the refusal streak: the next -EBUSY is a
+			# new episode and deserves its own recycle, not an instant reload.
+			recycles=0
+			nojoin_set 0
+			poll=$poll_up
+			rm -f "$RADIO_STATE"
+			# Issue #122: a stalled TX path still passes `iw link` and the
+			# wpa_state check, so the healthy branch is the only place the
+			# watchdog can still reach it.  Honour startup_grace so we
+			# cannot collide with the supplicant's own first scan, and
+			# let the cooldown in probe_tx() cap it at one per interval.
+			[ "$vif_age" -ge "$startup_grace" ] && probe_tx "linked"
+			continue
+		fi
+
+		down=$((down + poll))
+		# Default for the next sleep; the refusal branch below shortens it.
+		poll=$poll_up
+
+		# ---- stale-key wedge: count 4-way handshake timeouts ----
+		# A monotonic counter within a boot; a smaller value than last time
+		# means the kernel ring wrapped, so re-baseline instead of counting
+		# the whole ring as new.  The first pass baselines too: a driver
+		# reload does not clear dmesg, so without that the respawn would
+		# count the old lines as a fresh episode and reload in a loop.
+		hs_now="$(dmesg 2>/dev/null | grep -c "4WAY_HANDSHAKE_TIMEOUT")"
+		if [ -z "$hs_last" ] || [ "$hs_now" -lt "$hs_last" ]; then
+			hs_last="$hs_now"
+			hs_streak=0
+		elif [ "$hs_now" -gt "$hs_last" ]; then
+			hs_streak=$((hs_streak + hs_now - hs_last))
+			hs_last="$hs_now"
+		fi
+
+		# ---- wedge check: probe EARLY, at scan_probe_after ----
+		# A refused scan is a specific wedge signal and the probe is read-only,
+		# so there is no reason to wait the full recover_after.  The reload only
+		# fires after RESTART_AFTER consecutive refusals, which is what confirms
+		# a wedge rather than wpa_supplicant's own (transient) reconnect scan.
+		if [ -n "$sta_if" ] && [ "$down" -ge "$scan_probe_after" ] && [ "$vif_age" -ge "$startup_grace" ]; then
+			scan_any_channel "$sta_if"
+			up_ch="$UP_CH"
+
+			if [ "$SCAN_REFUSED" = 1 ]; then
+				# Our own probe-TX scan can still be on the air when the link
+				# drops.  Its -EBUSY is a collision with us, not a wedge --
+				# counting it would reload the driver for no reason (exactly
+				# the false reload seen on the v12 bench).  Wait it out.
+				if probe_inflight; then
+					poll=$poll_down
+					continue
+				fi
+				# Do NOT recycle the STA and do NOT reset down here.  recycle_sta
+				# cannot clear a parked scan_req; keeping down means the next
+				# probe is one poll_down away, so the wedge is confirmed and
+				# the driver reloaded in ~2 polls, not after a long recycle loop.
+				recycles=$((recycles + 1))
+				if [ "$recycles" -ge "$RESTART_AFTER" ]; then
+					radio_budget
+					if [ "$RADIO_WAIT" -gt 0 ]; then
+						waits=$((waits + 1))
+						# One line per ~10 min of waiting, not per pass.
+						if [ "$waits" -eq 1 ] || [ $((waits % 8)) -eq 0 ]; then
+							logger -t wifi-sta "watchdog: scan stuck; radio restart $RADIO_N not due for another $((RADIO_WAIT / 60)) min"
+						fi
+						recycles=0
+						continue
+					fi
+					waits=0
+					radio_spent
+					logger -t wifi-sta "watchdog: scan stuck (-EBUSY persists); reloading the driver (attempt $RADIO_N)"
+					radio_restart
+					exit 0
+				fi
+				# A refusal is being confirmed: poll fast so the next probe is
+				# seconds away, not a full poll later.  Only while confirming --
+				# a clean-but-down link stays on poll_up (see the constants).
+				poll=$poll_down
+				logger -t wifi-sta "watchdog: scan refused (-EBUSY) ($recycles/$RESTART_AFTER); re-probing in ${poll_down}s"
+				continue
+			fi
+
+			# A clean scan ends the refusal streak.
+			recycles=0
+		fi
+
+		# ---- stale-key wedge: escalate on the handshake counter ----
+		# Deliberately before the recover_after gate: the handshake counter
+		# is proof on its own, and waiting a full minute per attempt is what
+		# turned the 2026-11-05 outage into 9 minutes.
+		if [ "$hs_streak" -ge "$HANDSHAKE_MAX" ] && [ "$vif_age" -ge "$startup_grace" ]; then
+			radio_budget
+			if [ "$RADIO_WAIT" -gt 0 ]; then
+				waits=$((waits + 1))
+				if [ "$waits" -eq 1 ] || [ $((waits % 8)) -eq 0 ]; then
+					logger -t wifi-sta "watchdog: $hs_streak 4-way handshake timeouts; radio restart $RADIO_N not due for another $((RADIO_WAIT / 60)) min"
+				fi
+				# Do not re-fire on the same timeouts every poll while the
+				# ladder is waiting; the next new one starts a fresh count.
+				hs_streak=0
+				continue
+			fi
+			waits=0
+			radio_spent
+			hs_count_inc
+			logger -t wifi-sta "watchdog: $hs_streak 4-way handshake timeouts (the firmware kept the old BSS/key); reloading the driver (attempt $RADIO_N, $(hs_count_get) since boot)"
+			radio_restart
+			exit 0
+		fi
+
+		# ---- everything below needs the full recover_after ----
+		[ "$down" -lt "$recover_after" ] && continue
+
+		if [ -z "$sta_if" ]; then
+			logger -t wifi-sta "watchdog: STA vif missing for ${down}s; recycling"
+			recycle_sta ""
+			down=0
+			continue
+		fi
+
+		# up_ch was set by the early probe above (recover_after >= scan_probe_after).
+		ap="$(find_ap)"
+		ap_ch="$(ap_channel "$ap")"
+
+		if [ -n "$up_ch" ] && [ -n "$ap_ch" ] && [ "$up_ch" != "$ap_ch" ]; then
+			logger -t wifi-sta "watchdog: down ${down}s and upstream '$UP_SSID' moved to channel $up_ch (AP on $ap_ch); recycling the STA"
+			recycle_sta "$sta_if"
+			nojoin_set 0
+		elif [ -n "$up_ch" ] && [ "$up_ch" = "$ap_ch" ]; then
+			# The upstream is in the scan ON OUR OWN CHANNEL and there is still
+			# no link.  That is not "no signal" -- wpa_supplicant is stuck, and
+			# its retry state (auth_failures plus the SSID-TEMP-DISABLED timer)
+			# lives inside the process, so nothing outside it can clear the
+			# backoff.  Restart the supplicant first: procd brings it back and
+			# the radio, with the AP, stays up -- unlike radio_restart below.
+			if wrong_key "$UP_SSID"; then
+				# A rejected password.  Neither a restart nor a driver reload
+				# can fix it, and wifi-sta-wpa-event already told the user.
+				# Leave the counter at 1 so this is said once per episode, not every
+				# recover_after; a connect clears it.
+				if [ "$(nojoin_get)" = 0 ]; then
+					logger -t wifi-sta "watchdog: upstream '$UP_SSID' is in range but its password was rejected; waiting for it to be corrected"
+				fi
+				nojoin_set 1
+			else
+				nj=$(( $(nojoin_get) + 1 ))
+				nojoin_set "$nj"
+				if [ "$nj" -gt "$SUPPLICANT_MAX" ]; then
+					# A fresh supplicant keeps failing to join, so the wedge is
+					# below it.  Escalate to the driver reload on the same
+					# budget as the -EBUSY path: it costs the whole radio.
+					radio_budget
+					if [ "$RADIO_WAIT" -gt 0 ]; then
+						waits=$((waits + 1))
+						# One line per ~8 min of waiting, not per pass.
+						if [ "$waits" -eq 1 ] || [ $((waits % 8)) -eq 0 ]; then
+							logger -t wifi-sta "watchdog: cannot join '$UP_SSID' on ch $up_ch; radio restart $RADIO_N not due for another $((RADIO_WAIT / 60)) min"
+						fi
+						down=0
+						continue
+					fi
+					waits=0
+					radio_spent
+					logger -t wifi-sta "watchdog: '$UP_SSID' visible on ch $up_ch but no link after $SUPPLICANT_MAX supplicant restarts; reloading the driver (attempt $RADIO_N)"
+					radio_restart
+					exit 0
+				fi
+				logger -t wifi-sta "watchdog: upstream '$UP_SSID' visible on ch $up_ch but no link for ${down}s; restarting wpa_supplicant ($nj/$SUPPLICANT_MAX)"
+				recycle_sta "$sta_if"
+			fi
+		else
+			# Upstream not in the scan at all (or the AP has no channel yet):
+			# nothing to fix here, and logging every minute would flood the
+			# ring buffer.  First occurrence, then one in five (~5 min).
+			nojoin_set 0
+			miss=$((miss + 1))
+			if [ "$miss" -eq 1 ] || [ $((miss % 5)) -eq 0 ]; then
+				logger -t wifi-sta "watchdog: down ${down}s, no channel mismatch (upstream=${UP_SSID:-not seen} ch=${up_ch:-none} ap=${ap_ch:-none}); leaving it to wpa_supplicant"
+			fi
+		fi
+		down=0
+	done
+}
+
+# Machine-readable state for the LuCI page: key=value lines, nothing else.
+# "key=value", one per line.  An SSID may legally contain a newline, which would
+# break the line protocol (and could inject a second key), so fold CR/LF to
+# spaces before printing.
+kv() {
+	printf '%s=%s\n' "$1" "$(printf '%s' "$2" | tr '\n\r' '  ')"
+}
+
+run_status() {
+	local ap sta link sta_ch ap_ch
+
+	kv enabled "$enabled"
+	kv ssid "$ssid"
+	kv macaddr "$macaddr"
+	kv dhcp "$dhcp"
+	kv radio "$radio"
+	kv recover_after "$recover_after"
+	kv probe_tx_recovery "$probe_tx_recovery"
+	kv probe_tx_interval "$probe_tx_interval"
+	# Driver reloads caused by the handshake-timeout path since boot (the
+	# watchdog's other escalation reasons are not counted here).
+	kv hs_escalations "$(hs_count_get)"
+	kv key_mgmt "${key_mgmt:-auto}"
+	# Saved networks (enabled profiles) and any whose password was rejected
+	# since the last start (space-separated SSIDs).
+	kv profiles "$PROFILE_ENABLED"
+	wk=""
+	[ -f /var/run/wifi-sta-wrongkey ] &&
+		wk="$(tr '\n' ' ' < /var/run/wifi-sta-wrongkey | sed 's/ *$//')"
+	kv wrong_key "$wk"
+	# Effective announce-hostname (configured value or the system default) so
+	# the LuCI page can show what would actually be sent.
+	kv hostname "$(sta_hostname)"
+
+	ap="$(find_ap)"
+	sta="$(find_sta)"
+	kv ap_iface "$ap"
+	kv sta_iface "$sta"
+
+	if [ -n "$ap" ]; then
+		ap_ch="$(ap_channel "$ap")"
+		kv ap_state "$(ap_state "$ap")"
+		kv ap_channel "$ap_ch"
+		# "ssid <name>" -- a hidden SSID prints the bare word, so require the
+		# space and let the empty result through.
+		kv ap_ssid "$(iw dev "$ap" info 2>/dev/null | sed -n 's/^[[:space:]]*ssid //p' | head -n 1)"
+		kv ap_clients "$(iw dev "$ap" station dump 2>/dev/null | grep -c '^Station')"
+	fi
+
+	if [ -n "$sta" ]; then
+		# Read the link block once: it is parsed several times below, and a
+		# flap between two separate "iw" calls would produce a mixed answer.
+		link="$(iw dev "$sta" link 2>/dev/null)"
+
+		if printf '%s\n' "$link" | grep -q '^Connected'; then
+			sta_ch="$(iw dev "$sta" info 2>/dev/null | awk '/^[[:space:]]*channel/ { print $2; exit }')"
+			kv sta_connected 1
+			# "SSID: my: net" must keep its colon; -F': ' would cut it to "my".
+			kv sta_ssid "$(printf '%s\n' "$link" | sed -n 's/^[[:space:]]*SSID: //p' | head -n 1)"
+			kv sta_bssid "$(printf '%s\n' "$link" | awk '/^Connected to/ { print $3; exit }')"
+			kv sta_channel "$sta_ch"
+			# Field after the label, not $2/$3: iw may print the signal as
+			# "-55 [-60, -58] dBm", and older builds put "tx bitrate:" on the
+			# same line as "signal:".
+			kv sta_signal "$(printf '%s\n' "$link" | awk '/signal:/ { for (i = 1; i <= NF; i++) if ($i == "signal:") { print $(i + 1) " dBm"; exit } }')"
+			kv sta_bitrate "$(printf '%s\n' "$link" | awk '/tx bitrate:/ { for (i = 1; i <= NF; i++) if ($i == "bitrate:") { print $(i + 1) " " $(i + 2); exit } }')"
+		else
+			kv sta_connected 0
+		fi
+
+		kv sta_ip "$(ip -4 -br addr show "$sta" 2>/dev/null | awk '{ print $3; exit }')"
+	fi
+
+	# Do the two roles sit on the same channel?  (One radio: they must.)
+	# Reuse the values already printed so the two answers cannot disagree.
+	if [ -n "$ap" ] && [ -n "$sta" ]; then
+		if [ -n "$ap_ch" ] && [ -n "$sta_ch" ] && [ "$sta_ch" = "$ap_ch" ]; then
+			kv channel_match 1
+		else
+			kv channel_match 0
+		fi
+	fi
+}
+
+case "$MODE" in
+sta)  bring_up_sta ;;
+dhcp) run_dhcp ;;
+watchdog) run_watchdog ;;
+status)   run_status ;;
+*)    echo "usage: $0 sta|dhcp|watchdog|status" >&2; exit 1 ;;
+esac

@@ -1,0 +1,1035 @@
+#!/bin/sh
+# BOARDS: hmuf02v5, jz02, mf800b, mifib-v12, uf02, uf896, ufi001b, ufi003, uz801
+# Modem Bearer Stall Watchdog — LTE-Native (Android-Equivalent) Implementation
+#
+# RRC idle/connected transitions occur naturally via eNodeB inactivity timers,
+# and QMI WDS dormancy is monitored via --wds-get-dormancy-status.
+# The BAM-DMUX Phase 5 persistent-channel patch keeps DMA channels alive
+# through power collapse, eliminating the need for artificial keepalive pings.
+#
+# This watchdog detects genuine user-plane stalls (eNodeB DRB de-scheduling or
+# RF freeze) by monitoring wwan0 RX counters and WDS packet service status:
+
+# --- --help ---------------------------------------------------------------
+case "${1:-}" in
+	-h|--help)
+		cat <<'USAGE'
+Usage: modem-bearer-watchdog [--help]
+
+Passive LTE-native bearer watchdog.  Watches wwan0 RX counters and the QMI WDS
+packet-service state, reports new modem fatals, recovers a stuck bearer, and
+nudges a zombie modem (DMS offline / ModemManager dead) back online.  Started
+by procd (/etc/init.d/modem-bearer-watchdog); takes no arguments.
+
+Configuration (uci, section.option = default):
+  modem-watchdog.general.enabled                1
+  modem-watchdog.general.stall_timeout          30    (seconds)
+  modem-watchdog.general.check_interval         5     (seconds)
+  modem-watchdog.general.cooldown_seconds       60
+  modem-watchdog.general.mobile_optimized       0
+  modem-watchdog.general.auto_mobile            0
+  modem-watchdog.general.mobile_grace_secs      180
+  modem-watchdog.general.cell_poll_secs         15
+  modem-watchdog.keepalive.enabled              1
+  modem-watchdog.keepalive.interval             10
+  modem-watchdog.keepalive.target               1.1.1.1
+  modem-watchdog.recovery.bearer_down_recover_secs  30
+  modem-watchdog.recovery.zombie_nudge_secs     60
+  modem-watchdog.recovery.voice_alive           0
+  modem-watchdog.recovery.voice_hold_secs       300
+  modem-watchdog.recovery.data_plan             1     (1|0|auto; auto opts in to inference)
+  modem-watchdog.recovery.drop_default_route    0
+  modem-watchdog.recovery.himi_ok_enabled       1
+  modem-watchdog.recovery.himi_ok_interval      20
+
+Options:
+  -h, --help   Show this help and exit
+
+Log:  logread -e modem-stall-watchdog
+USAGE
+		exit 0
+		;;
+esac
+
+LOCKFILE="/var/lock/modem-bearer.lock"
+
+# Modem remoteproc control node (used by Stage 3 SSR recovery)
+RPROC_STATE="/sys/devices/platform/soc@0/4080000.remoteproc/remoteproc/remoteproc0/state"
+
+# The modem remoteproc's device tag, as it appears in kernel log lines
+# (e.g. "qcom-q6v5-mss 4080000.remoteproc: fatal error received: ...").  The
+# fatal observer MUST match only the modem's own lines: the WCNSS/Wi-Fi firmware
+# (a204000.remoteproc, driver "qcom-wcnss-pil") uses the identical wording for its
+# own watchdog crash ("dog.c:1561:Watchdog startup timeout"), so an unfiltered
+# grep mis-reports a Wi-Fi crash as a MODEM fatal.
+MODEM_RPROC_TAG="4080000.remoteproc"
+
+# Default baseline fallback values
+STALL_TIMEOUT=30
+CHECK_INTERVAL=5
+COOLDOWN_SECS=60
+KEEPALIVE_ENABLED=1
+KEEPALIVE_INTERVAL=120
+KEEPALIVE_TARGET="openwrt.org"
+
+# --- Mobility profile (auto_mobile ON by default; starts stationary, auto-detects movement). ---
+#
+# When travelling, serving cells change frequently; the aggressive 30/5 stall
+# profile avoids declaring a stall on the brief RX gaps that accompany a
+# handover.  The detector watches the serving cell over D-Bus (mmcli, which
+# reuses ModemManager's own QMI client -- never a qmicli poll loop, which
+# previously exhausted QMI ClientIds and wedged the modem) and, on a genuine
+# *forward* cell change, holds the mobile profile for mobile_grace_secs.  A
+# ping-pong between two cells on a boundary is debounced so a parked device
+# does not flap into the mobile profile.  Reverting to stationary only LENGTHENS
+# stall_timeout (more patient), so the transition can never precipitate a
+# teardown it would not have taken anyway.
+MOBILE_OPTIMIZED=0
+AUTO_MOBILE=0
+MOBILE_GRACE_SECS=180
+CELL_POLL_SECS=15
+CELL_KEY=""          # current serving cell key (PLMN:area:cell-id)
+CELL_PREV=""         # the cell immediately before the current one
+MOBILE_ACTIVE=0      # 1 while the grace window is open
+MOBILE_EXPIRE=0      # epoch second at which the grace window closes
+LAST_CELL_POLL=0     # epoch second of the last mmcli sample
+LAST_EFFECTIVE_PROFILE=""  # for logging profile transitions
+
+LAST_TX=0
+LAST_RX=0
+STALL_COUNT=0
+LAST_KEEPALIVE=0
+LAST_KEEPALIVE_LOG=0
+LAST_RECOVERY=0
+RECOVERY_ATTEMPTS=0
+MAX_RECOVERY_ATTEMPTS=1
+EXTENDED_COOLDOWN_SECS=300
+RECOVERY_FAILED=0
+
+# Stuck-bearer re-drive (see the note at step 3).  A bearer that is DOWN in
+# netifd for longer than this is not a transient rebuild; re-arm it.
+BEARER_DOWN_SECS=0
+BEARER_REARM_COOLDOWN=60
+LAST_BEARER_REARM=0
+
+# Post-fatal zombie nudge (ledger §112.161, 2026-10-06).
+#
+# A modem fatal at ~902.6 s is followed by a crash-recovery restart that can land
+# the modem in a LOW-POWER ZOMBIE: DMS `shutting-down`, NAS
+# `not-registered-searching`, ModemManager "no modem object".  Measured twice on
+# 2026-10-06: a modem/SSR restart does NOT clear it (a pre-emptive SSR at AP
+# 20504 left it `shutting-down`), but `qmicli --dms-set-operating-mode=online`
+# DOES (`online` + `registered`, ~10 s, reproduced n = 2).  The old loop only
+# logged "waiting for MM to re-probe" and waited forever, so a post-fatal zombie
+# left the device without cellular until a cold reboot.
+#
+# Attempt the nudge only after the bearer has been down with NO modem object for
+# this long, and only every ZOMBIE_NUDGE_COOLDOWN seconds (bounded, so it cannot
+# churn during a genuine boot).  ⚠ This recovers the SHALLOW zombie only; the
+# DEEP one (RF `none`) does not respond (ledger §112.108 Case A).
+ZOMBIE_DOWN_SECS=0
+LAST_ZOMBIE_NUDGE=0
+ZOMBIE_NUDGE_COOLDOWN=120
+ZOMBIE_QMI_DEV="/dev/wwan0qmi0"
+
+# LAST_FATAL_COUNT lets the loop notice a NEW modem "fatal error received" line
+# and log it (step 1a).  Only the modem remoteproc's own fatals are counted (see
+# MODEM_RPROC_TAG).  A fatal is followed by a crash-recovery restart, which is
+# what can leave the modem in the post-fatal ZOMBIE handled at step 3.
+LAST_FATAL_COUNT=0
+
+# Connectivity verification: standard DNS query to carrier/configured DNS.
+#
+# RETRYING IS MANDATORY. The modem drops the FIRST uplink packet after it has been
+# RRC-idle (WDS dormancy 'traffic-channel-dormant'): that packet triggers the RRC
+# Service Request but is not delivered. Measured 2026-09-20 (Doc 147 §5.4):
+#
+#   * a single `ping -c 1` after 120 s idle gets NO reply, 5/5 rounds, even with a
+#     20 s timeout, while the very next packet always succeeds;
+#   * a 5-packet burst after 120 s idle gives 4/5 - exactly the first one lost -
+#     and dormancy then flips to 'traffic-channel-active'.
+#
+# The link is NOT stalled in that state: the modem is registered, the bearer is
+# connected and the AP has a valid address and route. A single-attempt probe
+# therefore produces a false "stall", and the old single-attempt version is what
+# drove the watchdog into Stage 2 (`ubus call network.interface.modem down`) -
+# which, before the bam-dmux fix, panicked the kernel (Doc 147 §4).
+#
+# Android never makes this mistake: TCP retransmits, and DcTracker's data-stall
+# alarm waits 60 s rather than acting on one lost probe. Do the retrying here.
+PROBE_ATTEMPTS=3
+PROBE_GAP=2
+
+# How many consecutive failed (already-retrying) probes before escalating to the
+# recovery ladder. See the note above verify_rx_connectivity().
+PROBE_FAIL_MIN=2
+PROBE_FAILS=0
+VOICE_HOLD_UNTIL=0
+RX_SEEN_FLAG=/tmp/modem-watchdog.rx_seen    # SIM that had a downlink since boot
+RX_SEEN_SIM=""                              # cached; cleared when the bearer drops
+
+verify_rx_connectivity() {
+    local dns_server rx_pre rx_post attempt
+    dns_server=$(ubus call network.interface.modem status 2>/dev/null | jsonfilter -e '@["dns-server"][0]' 2>/dev/null)
+    [ -z "$dns_server" ] && dns_server="8.8.8.8"
+
+    for attempt in 1 2 3; do
+        rx_pre=$(cat /sys/class/net/wwan0/statistics/rx_packets 2>/dev/null || echo 0)
+        nslookup "${KEEPALIVE_TARGET:-openwrt.org}" "$dns_server" >/dev/null 2>&1 || true
+        rx_post=$(cat /sys/class/net/wwan0/statistics/rx_packets 2>/dev/null || echo 0)
+        if [ "$rx_post" -gt "$rx_pre" ]; then
+            [ "$attempt" -gt 1 ] && logger -t modem-stall-watchdog \
+                "Connectivity probe recovered on attempt $attempt/$PROBE_ATTEMPTS (first-packet-after-dormancy loss, link is healthy)"
+            return 0
+        fi
+        [ "$attempt" -lt "$PROBE_ATTEMPTS" ] && sleep "$PROBE_GAP"
+    done
+    return 1
+}
+
+# --- Voice liveness -----------------------------------------------------------
+#
+# A SIM with a voice-only plan gets an internet bearer that connects but never
+# carries a downlink packet.  Measured 2026-11-03 on UFI003: the stall ladder
+# took that for a stall and SSR'd the modem 11 times in 12 h until it no longer
+# booted ("PBL boot timed out").  No restart can create a downlink the plan
+# does not have, so for such a SIM the ladder only runs when the modem is not
+# alive for voice.  A SIM that had a downlink keeps the ladder
+# (a stall there is what it is for) unless a call is in progress: Stage 2/3
+# would drop it.
+
+# The current SIM as a hash of its ICCID (the ICCID itself is not kept), or
+# nothing when ModemManager has no SIM.  After a swap, sim-hotplug makes
+# ModemManager re-read the card, so the ICCID changes with it.
+sim_id() {
+    local iccid
+    iccid=$(timeout 15 mmcli -i any -K 2>/dev/null | \
+        sed -n 's/^sim\.properties\.iccid *: *\([0-9A-Fa-f]\{6,\}\).*/\1/p' | head -n1)
+    [ -n "$iccid" ] && echo "$iccid" | md5sum | cut -c1-16
+}
+
+# 0 when the RX history is worth keeping: the voice liveness hold is the only
+# thing that reads it, so with voice_alive=0 the daemon must not spend a
+# ModemManager round-trip (up to 15 s) on every new bearer.
+rx_tracking_enabled() {
+    [ "$(uci -q get modem-watchdog.recovery.voice_alive || echo 0)" = "1" ]
+}
+
+# Records the SIM that had a downlink packet.  ModemManager is only asked
+# once per bearer: RX_SEEN_SIM is cleared when the bearer goes down, which a
+# SIM swap always does.
+mark_rx_seen() {
+    [ -n "$RX_SEEN_SIM" ] && return
+    RX_SEEN_SIM=$(sim_id)
+    [ -n "$RX_SEEN_SIM" ] || RX_SEEN_SIM=unknown
+    echo "$RX_SEEN_SIM" > "$RX_SEEN_FLAG"
+}
+
+# 0 when the SIM is taken to have no data service: recovery.data_plan '0', or
+# 'auto' (default) and no downlink packet on wwan0 with this SIM since boot.
+# A SIM swapped in after a data SIM starts again from "no downlink".
+no_data_service() {
+    local seen cur
+    case "$(uci -q get modem-watchdog.recovery.data_plan || echo 1)" in
+        0) NO_DATA_WHY="data_plan is 0"; return 0 ;;
+        1) return 1 ;;
+    esac
+    NO_DATA_WHY="no downlink with this SIM since boot, voice-only SIM?"
+    [ -f "$RX_SEEN_FLAG" ] || return 0
+    seen=$(cat "$RX_SEEN_FLAG")
+    [ "$seen" = unknown ] && return 1
+    cur=$(sim_id)
+    [ -n "$cur" ] && [ "$cur" != "$seen" ]
+}
+
+# The modem is registered (CS or PS, any home/roaming variant) and its serving
+# cell measurements change between queries.  --get-cell-info is answered by
+# the modem on demand (through ModemManager's own client, no extra QMI
+# ClientId) and the idle-mode RSRP/RSRQ or RSCP/RxLev move by tenths of a dB
+# every query; a hung firmware does not answer, a frozen receiver repeats
+# itself or has no serving cell.  Works without IMS (3G/2G voice, CSFB).
+radio_alive() {
+    local a b i
+    timeout 15 mmcli -m any -K 2>/dev/null | \
+        grep -Eq '^modem\.3gpp\.registration-state *: (home|roaming)' || return 1
+    a=$(timeout 15 mmcli -m any --get-cell-info 2>/dev/null | grep -o 'serving: yes.*')
+    [ -n "$a" ] || return 1
+    for i in 1 2 3; do
+        sleep 3
+        b=$(timeout 15 mmcli -m any --get-cell-info 2>/dev/null | grep -o 'serving: yes.*')
+        [ -n "$b" ] && [ "$b" != "$a" ] && return 0
+    done
+    return 1
+}
+
+# Prints the reason and returns 0 when the modem must not be restarted for a
+# missing downlink.  The IMS query goes over QRTR, not /dev/wwan0qmi0, so it
+# uses no WDS/NAS ClientId; a modem without IMS (HMUF02-V05) reports
+# not-registered and falls through to radio_alive.
+voice_alive() {
+    [ "$(uci -q get modem-watchdog.recovery.voice_alive || echo 0)" = "1" ] || return 1
+    if timeout 15 mmcli -m any --voice-list-calls 2>/dev/null | \
+            grep -Eq '/Call/.*\((active|held|dialing|ringing-out|ringing-in|waiting)\)'; then
+        echo "a call is in progress"
+        return 0
+    fi
+    no_data_service || return 1
+    if command -v qmicli >/dev/null 2>&1 && \
+       timeout 15 qmicli -d qrtr://0 --imsa-get-ims-registration-status 2>/dev/null | \
+            grep -q "Status: 'registered'"; then
+        echo "IMS is registered ($NO_DATA_WHY)"
+        return 0
+    fi
+    if radio_alive; then
+        echo "the modem is registered with live cell measurements ($NO_DATA_WHY)"
+        return 0
+    fi
+    return 1
+}
+
+# A SIM without data service, held by voice_alive, must not carry traffic:
+# while the Wi-Fi station reconnects, the default route falls back to the
+# modem's empty bearer, and on UFI003 (2026-11-03) those fallbacks during calls
+# came with modem fatals at a2_power.c:1216 (the A2 power vote cycling).  With
+# recovery.drop_default_route '1' such a hold removes the modem's
+# default routes; netifd adds them again when the bearer reconnects, so they
+# are removed on every check, and put back when the hold ends.  Only while
+# another uplink has a default route, or had one in the last OTHER_UPLINK_GRACE
+# seconds (a station reconnect): with the modem as the only uplink the route
+# is the one way a SIM that had no downlink yet (stuck first attach) can still
+# get one and end the hold.
+DROPPED_ROUTES=/tmp/modem-watchdog.dropped-routes   # "<family> <ip route args>"
+DROP_ROUTES=0                                       # the current hold drops them
+OTHER_UPLINK_GRACE=300
+OTHER_UPLINK_AT=0                                   # last seen default route not on wwan0
+
+other_uplink() {
+    { ip -4 route show default; ip -6 route show default; } 2>/dev/null | \
+        grep -qv ' dev wwan0' && OTHER_UPLINK_AT=$NOW
+    [ "$OTHER_UPLINK_AT" -gt 0 ] && [ $((NOW - OTHER_UPLINK_AT)) -lt "$OTHER_UPLINK_GRACE" ]
+}
+
+drop_modem_routes() {
+    local fam line
+    for fam in 4 6; do
+        ip -$fam route show default dev wwan0 2>/dev/null | while read -r line; do
+            # shellcheck disable=SC2086  # $line is a list of "ip route" args
+            ip -$fam route del $line dev wwan0 2>/dev/null || continue
+            echo "$fam $line" >> "$DROPPED_ROUTES"
+            logger -t modem-stall-watchdog "Removed the modem's IPv$fam default route for the voice liveness hold (SIM without data service)."
+        done
+    done
+}
+
+restore_modem_routes() {
+    local fam line
+    [ -f "$DROPPED_ROUTES" ] || return 0
+    while read -r fam line; do
+        # shellcheck disable=SC2086
+        ip -$fam route add $line dev wwan0 2>/dev/null
+    done < "$DROPPED_ROUTES"
+    rm -f "$DROPPED_ROUTES"
+    logger -t modem-stall-watchdog "Restored the modem's default route(s)."
+}
+
+# --- Mobility detection -------------------------------------------------------
+#
+# Build a stable per-serving-cell key from ModemManager's 3GPP location info,
+# read over D-Bus (no GPS, no qmicli poll).  Returns 0 and prints the key on
+# stdout, 1 if the cell cannot be read.  PLMN + area code (TAC for LTE, LAC for
+# 2G/3G) + cell id is globally unique within a PLMN, so it is a safe change
+# signal.  This is the proven method from the 80-minute drive probe
+# (/tmp/handover_probe3.sh): 192 handovers across JIO with zero stalls.
+get_serving_cell_key() {
+    local loc ci lac tac mcc mnc area key
+    loc=$(mmcli -m any --location-get 2>/dev/null) || return 1
+    ci=$(printf '%s\n' "$loc"   | sed -n "s/.*cell id: *\([0-9A-Fa-f]*\).*/\1/p" | head -1)
+    lac=$(printf '%s\n' "$loc"   | sed -n "s/.*location area code: *\([0-9A-Fa-f]*\).*/\1/p" | head -1)
+    tac=$(printf '%s\n' "$loc"   | sed -n "s/.*tracking area code: *\([0-9A-Fa-f]*\).*/\1/p" | head -1)
+    mcc=$(printf '%s\n' "$loc"   | sed -n "s/.*operator mcc: *\([0-9]*\).*/\1/p" | head -1)
+    mnc=$(printf '%s\n' "$loc"   | sed -n "s/.*operator mnc: *\([0-9]*\).*/\1/p" | head -1)
+    [ -z "$ci" ] && return 1
+    area="${tac:-$lac}"
+    key="${mcc}${mnc}:${area}:${ci}"
+    printf '%s' "$key"
+}
+
+# Throttled to CELL_POLL_SECS.  Updates CELL_KEY/CELL_PREV and the
+# MOBILE_ACTIVE/MOBILE_EXPIRE state.  Safe to call every loop iteration.
+sample_mobility() {
+    local now key
+    now=$(date +%s)
+    [ $((now - LAST_CELL_POLL)) -lt "$CELL_POLL_SECS" ] && return 0
+    LAST_CELL_POLL="$now"
+
+    key=$(get_serving_cell_key) || return 0
+    [ -z "$key" ] && return 0
+
+    if [ -n "$CELL_KEY" ] && [ "$key" != "$CELL_KEY" ]; then
+        # A distinct new cell appeared.  Ping-pong debounce: a device parked on
+        # a boundary bouncing between exactly two cells must NOT toggle the
+        # mobile profile.  A return to CELL_PREV is that bounce; only a third,
+        # genuinely different cell counts as forward movement.  The very first
+        # distinct transition (CELL_PREV still empty) is also suppressed so a
+        # startup re-acquisition cannot trip it.
+        if [ -n "$CELL_PREV" ] && [ "$key" != "$CELL_PREV" ]; then
+            if [ "$MOBILE_ACTIVE" != "1" ]; then
+                logger -t modem-stall-watchdog "MOBILITY: forward cell change (${CELL_KEY} -> ${key}); entering mobile profile for ${MOBILE_GRACE_SECS}s"
+            fi
+            MOBILE_ACTIVE=1
+            MOBILE_EXPIRE=$((now + MOBILE_GRACE_SECS))
+        fi
+        CELL_PREV="$CELL_KEY"
+    fi
+    CELL_KEY="$key"
+
+    if [ "$MOBILE_ACTIVE" = "1" ] && [ "$now" -ge "$MOBILE_EXPIRE" ]; then
+        logger -t modem-stall-watchdog "MOBILITY: no forward cell change for ${MOBILE_GRACE_SECS}s; reverting to stationary profile"
+        MOBILE_ACTIVE=0
+    fi
+}
+#
+# Android-parity clean-restart node (kernel patch 826).  Writing the literal
+# string "restart" runs the stop -> power-up pair on the system workqueue and
+# returns immediately -- exactly what Android's subsystem_restart framework
+# does for /sys/kernel/debug/msm_subsys/modem (subsystem_restart_wq_func()).
+#
+# This is the ONLY restart lever the watchdog uses.  The synchronous
+# remoteproc0/state stop/start is deliberately NOT used: its stop path blocks
+# the writer inside the q6v5 force-stop handshake, and a writer blocked there
+# can be caught by the PMIC watchdog (ledger items 45/47/48 -- the stop
+# handshake bit the modem's own watchdog, and one such restart reset the AP).
+# Patch 826 is applied unconditionally (msm89xx/patches/) and OpenWrt mounts
+# debugfs at boot (init.d/boot), so the node is always present on our images;
+# if it is ever missing we say so rather than fall back to the blocking lever.
+# Used by the stall ladder's Stage 3.
+MSM_SUBSYS_RESTART="/sys/kernel/debug/msm_subsys/modem"
+
+# Restart the modem subsystem via the async msm_subsys node.  Return 0 once the
+# restart has completed (restart_count advanced), 1 if the node is absent or
+# the restart did not complete.
+modem_restart() {
+    [ -w "$MSM_SUBSYS_RESTART" ] || {
+        logger -t modem-stall-watchdog "modem_restart: ${MSM_SUBSYS_RESTART} missing or not writable (patch 826 / debugfs not mounted); no restart lever."
+        return 1
+    }
+
+    # The node counts COMPLETED restarts, and the write returns before the
+    # workqueue has even run -- so wait for the counter to move instead of
+    # waiting for the state to read "running" (it still is, right now).
+    _before=$(cat "$MSM_SUBSYS_RESTART" 2>/dev/null)
+    echo restart > "$MSM_SUBSYS_RESTART" 2>/dev/null || return 1
+    _k=0
+    while [ "$_k" -lt 60 ]; do
+        _now=$(cat "$MSM_SUBSYS_RESTART" 2>/dev/null)
+        [ -n "$_now" ] && [ "$_now" != "$_before" ] && break
+        sleep 1
+        _k=$((_k + 1))
+    done
+    [ "$_k" -lt 60 ] || return 1
+    return 0
+}
+
+# Tests source this file to exercise the functions above; everything below is
+# the daemon itself.
+if [ "${MODEM_WATCHDOG_LIB_ONLY:-0}" = "1" ]; then
+    return 0 2>/dev/null || exit 0
+fi
+
+logger -t modem-stall-watchdog "Started modem bearer stall watchdog (Android-equivalent passive mode)"
+# Routes a previous instance removed for a hold that ended with it.
+restore_modem_routes
+# Configure ModemManager for 0s signal polling (unsolicited only, matching Android RIL)
+mmcli -m any --signal-setup=0 >/dev/null 2>&1 || true
+
+# Seed the fatal observer with the boot's EXISTING fatal count, so the loop
+# reports only NEW fatals -- a fatal that predates this watchdog run (e.g. before
+# a watchdog restart, or the crash that triggered a respawn) is history, not a
+# fresh event.  Log the baseline once so it is still visible.
+LAST_FATAL_COUNT=$(dmesg 2>/dev/null | grep "fatal error received" | grep -c "$MODEM_RPROC_TAG")
+case "$LAST_FATAL_COUNT" in ''|*[!0-9]*) LAST_FATAL_COUNT=0 ;; esac
+if [ "$LAST_FATAL_COUNT" -gt 0 ]; then
+    logger -t modem-stall-watchdog "Fatal observer: ${LAST_FATAL_COUNT} pre-existing modem fatal(s) in this boot's dmesg (baseline; will report only NEW ones)."
+fi
+
+while true; do
+    # Dynamically load UCI configuration
+    ENABLED=$(uci -q get modem-watchdog.general.enabled || echo 1)
+    if [ "$ENABLED" != "1" ] || [ -f /tmp/disable_modem_watchdog ]; then
+        STALL_COUNT=0
+        sleep "$CHECK_INTERVAL"
+        continue
+    fi
+
+    STALL_TIMEOUT=$(uci -q get modem-watchdog.general.stall_timeout || echo 30)
+    CHECK_INTERVAL=$(uci -q get modem-watchdog.general.check_interval || echo 5)
+    COOLDOWN_SECS=$(uci -q get modem-watchdog.general.cooldown_seconds || echo 60)
+    KEEPALIVE_ENABLED=$(uci -q get modem-watchdog.keepalive.enabled || echo 1)
+    KEEPALIVE_INTERVAL=$(uci -q get modem-watchdog.keepalive.interval || echo 10)
+    KEEPALIVE_TARGET=$(uci -q get modem-watchdog.keepalive.target || echo "1.1.1.1")
+    BEARER_DOWN_RECOVER_SECS=$(uci -q get modem-watchdog.recovery.bearer_down_recover_secs || echo 30)
+    ZOMBIE_NUDGE_SECS=$(uci -q get modem-watchdog.recovery.zombie_nudge_secs || echo 60)
+    MOBILE_OPTIMIZED=$(uci -q get modem-watchdog.general.mobile_optimized || echo 0)
+    AUTO_MOBILE=$(uci -q get modem-watchdog.general.auto_mobile || echo 0)
+    MOBILE_GRACE_SECS=$(uci -q get modem-watchdog.general.mobile_grace_secs || echo 180)
+    CELL_POLL_SECS=$(uci -q get modem-watchdog.general.cell_poll_secs || echo 15)
+
+    # 1. Check if modem remoteproc is running
+    RPROC=$(cat "$RPROC_STATE" 2>/dev/null)
+    if [ "$RPROC" != "running" ]; then
+        STALL_COUNT=0
+        sleep "$CHECK_INTERVAL"
+        continue
+    fi
+
+    # 1b. Resolve the effective stall profile.  Precedence:
+    #       mobile_optimized=1  -> forced aggressive 30/5 (manual opt-in);
+    #       auto_mobile=1       -> detector: moving -> 30/5, else config 60/10;
+    #       else                -> the configured stall_timeout/check_interval.
+    #   sample_mobility() is throttled to CELL_POLL_SECS, so calling it every
+    #   loop is cheap.  A profile change resets STALL_COUNT so a switch never
+    #   carries a half-accumulated count across the different thresholds.
+    EFFECTIVE_PROFILE="config"
+    if [ "$MOBILE_OPTIMIZED" = "1" ]; then
+        STALL_TIMEOUT=30
+        CHECK_INTERVAL=5
+        EFFECTIVE_PROFILE="mobile-forced"
+    elif [ "$AUTO_MOBILE" = "1" ]; then
+        sample_mobility
+        if [ "$MOBILE_ACTIVE" = "1" ]; then
+            STALL_TIMEOUT=30
+            CHECK_INTERVAL=5
+            EFFECTIVE_PROFILE="mobile-detected"
+        else
+            EFFECTIVE_PROFILE="stationary-detected"
+        fi
+    fi
+    if [ "$EFFECTIVE_PROFILE" != "$LAST_EFFECTIVE_PROFILE" ]; then
+        logger -t modem-stall-watchdog "PROFILE: ${LAST_EFFECTIVE_PROFILE:-none} -> ${EFFECTIVE_PROFILE} (stall_timeout=${STALL_TIMEOUT}s, check_interval=${CHECK_INTERVAL}s)"
+        STALL_COUNT=0
+        LAST_EFFECTIVE_PROFILE="$EFFECTIVE_PROFILE"
+    fi
+
+    # 1a. Fatal observer.  Count the modem's own "fatal error received" lines and
+    #     log any NEW one, so a fatal is visible in the watchdog's own log.  Only
+    #     the modem remoteproc is matched (MODEM_RPROC_TAG): the WCNSS/Wi-Fi
+    #     firmware reports its own watchdog crash with the same wording.  A fatal
+    #     is followed by a crash-recovery restart, which is what can leave the
+    #     modem in the post-fatal ZOMBIE handled at step 3 below.
+    FATAL_COUNT=$(dmesg 2>/dev/null | grep "fatal error received" | grep -c "$MODEM_RPROC_TAG")
+    case "$FATAL_COUNT" in
+        ''|*[!0-9]*) FATAL_COUNT="$LAST_FATAL_COUNT" ;;   # unreadable: keep the old value
+    esac
+    if [ "$FATAL_COUNT" -gt "$LAST_FATAL_COUNT" ]; then
+        _new=$(dmesg 2>/dev/null | grep "fatal error received" | grep "$MODEM_RPROC_TAG" | tail -n $((FATAL_COUNT - LAST_FATAL_COUNT)) | sed 's/.*fatal error received: *//' | tr '\n' ' ')
+        logger -t modem-stall-watchdog "MODEM FATAL OBSERVED (count ${LAST_FATAL_COUNT} -> ${FATAL_COUNT}); site(s): ${_new:-unknown}"
+    fi
+    LAST_FATAL_COUNT="$FATAL_COUNT"
+
+    # 2. BAM-DMUX A2 pin.
+    #
+    #    The A2 pin now lives in the DRIVER (kernel patch 848): the HMUF02-V5 board
+    #    DTS sets "qcom,a2-pin" on &bam_dmux, and bam_dmux_probe() calls
+    #    pm_runtime_forbid() -- the exact equivalent of holding
+    #    power/control=on -- so the A2 power-down vote can never run.  The
+    #    watchdog must NOT touch power/control any more: writing "on" here would
+    #    silently override a deliberate `a2_pin=0` A/B test.  The runtime knob
+    #    is /sys/module/qcom_bam_dmux/parameters/a2_pin.
+    #
+    # 3. Check if the netifd interface is up.
+    #
+    # ⚠ A down interface is NOT always transient.  netifd gates bring-up on the
+    # interface's `available` flag (`interface_set_available()`): an explicit
+    # `ubus ... up` on an UNAVAILABLE interface is a NO-OP that only records a
+    # NO_DEVICE error, and the flag is re-armed ONLY by a ModemManager `(+)`
+    # event (ModemManager-monitor -> proto_set_available 1).  If the
+    # modemmanager proto clears the flag (its `DEVICE_NOT_MANAGED` path, taken
+    # when its 5 s `mmcli` poll expires because MM is momentarily busy) while
+    # the modem OBJECT is unchanged, no further `(+)` will ever arrive and the
+    # interface stays down until something re-arms it.  Measured 2026-10-03:
+    # with the modem object present, `set_available 0` + `ubus up` leaves
+    # `up=false available=false NO_DEVICE` indefinitely (reproduced, 45 s).
+    #
+    # The normal post-SSR userspace rebuild is ~16 s (25 s outlier), so a bearer
+    # that is still down after BEARER_DOWN_RECOVER_SECS is STUCK, not transient.
+    # Re-drive it: `up` restores autostart, then re-arm `available` (the same
+    # action ModemManager-monitor uses) so netifd actually starts the proto.
+    # Only act when MM reports a modem object -- re-arming with no modem just
+    # makes the proto fail and clear the flag again (churn).  Cooldown-bounded.
+    IF_UP=$(ubus call network.interface.modem status 2>/dev/null | jsonfilter -e '@.up' 2>/dev/null)
+    if [ "$IF_UP" != "true" ]; then
+        STALL_COUNT=0
+        RX_SEEN_SIM=""
+        rm -f "$DROPPED_ROUTES"     # gone with the bearer; the next one has new ones
+        BEARER_DOWN_SECS=$((BEARER_DOWN_SECS + CHECK_INTERVAL))
+        NOW=$(date +%s)
+        # Only re-drive an interface that is SUPPOSED to be up.  `ubus ...
+        # down` clears autostart, so gating on autostart respects an
+        # intentional ifdown while still catching the stuck case -- the proto's
+        # `set_available 0` does NOT clear autostart.
+        #
+        # ... but a proto CONNECT failure is a third case that also clears
+        # autostart, and it is NOT an intentional ifdown.  Measured 2026-10-25
+        # on hmuf02v5: the first LTE attach after a cold boot timed out
+        # (ModemManager "Network timeout"), netifd recorded MM_CONNECT_FAILED
+        # and left the interface down with autostart=false -- while the modem
+        # itself re-registered and attached seconds later.  The autostart gate
+        # then skipped the interface on every check and the bearer stayed down
+        # for over an hour with no default route.  A recorded connect error is
+        # never a user ifdown (a clean ifdown leaves errors empty), so re-drive
+        # those too.  Accept both MM_CONNECT_FAILED (default) &
+        # MM_INTERFACE_RESTART (force_connection=1): either can be produced by
+        # the modemmanager proto for this exact transient boot-timeout.
+        # MM_FAILED_SETTING_PREFERRED_MODE too: measured 2026-11-03 on
+        # ufi003, after a modem fatal's crash-recovery restart the proto ran
+        # while the new modem object was still disabled, the mode change
+        # failed and proto_block_restart left the interface down for good
+        # (the modem connected again on the first re-drive).
+        IF_AUTO=$(ubus call network.interface.modem status 2>/dev/null | jsonfilter -e '@.autostart' 2>/dev/null)
+        IF_ERR=$(ubus call network.interface.modem status 2>/dev/null | jsonfilter -e '@.errors[0].code' 2>/dev/null)
+        if [ "$BEARER_DOWN_SECS" -ge "$BEARER_DOWN_RECOVER_SECS" ] && \
+           [ $((NOW - LAST_BEARER_REARM)) -ge "$BEARER_REARM_COOLDOWN" ] && \
+           { [ "$IF_AUTO" = "true" ] || [ "$IF_ERR" = "MM_CONNECT_FAILED" ] || [ "$IF_ERR" = "MM_INTERFACE_RESTART" ] || \
+             [ "$IF_ERR" = "MM_FAILED_SETTING_PREFERRED_MODE" ]; }; then
+            if mmcli -L 2>/dev/null | grep -q '/Modem/'; then
+                ZOMBIE_DOWN_SECS=0
+                logger -t modem-stall-watchdog "Bearer STUCK: netifd interface down ${BEARER_DOWN_SECS}s with a modem present; re-driving (up + re-arm availability)."
+                ubus call network.interface.modem up 2>/dev/null || true
+                ubus call network.interface.modem notify_proto '{"action":5,"available":true}' 2>/dev/null || true
+                LAST_BEARER_REARM=$NOW
+            else
+                logger -t modem-stall-watchdog "Bearer down ${BEARER_DOWN_SECS}s and ModemManager reports no modem object; waiting for MM to re-probe."
+                # Post-fatal ZOMBIE recovery (ledger §112.161, 2026-10-06).
+                #
+                # Measured 2026-10-06: after a fatal's crash-recovery restart the
+                # device can enter a TWO-LAYER zombie — (1) ModemManager is not on
+                # the bus (`mmcli -L` → "couldn't find the ModemManager process in
+                # the bus"; procd does NOT respawn a daemon that died without
+                # exiting) and (2) the modem is stuck in DMS `shutting-down`.
+                # Neither a modem/SSR restart nor either fix ALONE restores the
+                # bearer: measured, the QMI nudge alone left the bearer down, and
+                # the MM restart alone is not enough while the modem is
+                # `shutting-down`.  Recover BOTH.  The old loop only logged and
+                # waited forever, so a post-fatal zombie left the device without
+                # cellular until a cold reboot.  Cooldown-bounded; ⚠ recovers the
+                # SHALLOW zombie only (RF alive) — the DEEP one (RF `none`) does
+                # not respond (ledger §112.108 Case A).
+                ZOMBIE_DOWN_SECS=$((ZOMBIE_DOWN_SECS + CHECK_INTERVAL))
+                if [ "$ZOMBIE_DOWN_SECS" -ge "$ZOMBIE_NUDGE_SECS" ] && \
+                   [ $((NOW - LAST_ZOMBIE_NUDGE)) -ge "$ZOMBIE_NUDGE_COOLDOWN" ]; then
+                    if mmcli -L 2>&1 | grep -q "couldn't find the ModemManager"; then
+                        logger -t modem-stall-watchdog "ZOMBIE: ModemManager not on the bus; restarting modemmanager service"
+                        /etc/init.d/modemmanager restart >/dev/null 2>&1 || true
+                        sleep 5
+                    fi
+                    ZOMBIE_MODE=$(qmicli -d "$ZOMBIE_QMI_DEV" --dms-get-operating-mode 2>/dev/null | sed -n "s/.*Mode: '\(.*\)'/\1/p")
+                    case "$ZOMBIE_MODE" in
+                        shutting-down|offline|low-power|persistent-low-power)
+                            logger -t modem-stall-watchdog "ZOMBIE: DMS mode '${ZOMBIE_MODE}'; attempting --dms-set-operating-mode=online"
+                            qmicli -d "$ZOMBIE_QMI_DEV" --dms-set-operating-mode=online >/dev/null 2>&1 || true ;;
+                        *)
+                            logger -t modem-stall-watchdog "ZOMBIE: DMS mode '${ZOMBIE_MODE:-unknown}'; modem already online, no nudge" ;;
+                    esac
+                    LAST_ZOMBIE_NUDGE=$NOW
+                    ZOMBIE_DOWN_SECS=0
+                fi
+            fi
+        fi
+        sleep "$CHECK_INTERVAL"
+        continue
+    fi
+    BEARER_DOWN_SECS=0
+
+    # 4. Initialize counters on first run; do not poll QMI WDS during idle to preserve DRX sleep
+    NOW=$(date +%s)
+
+    # 5. Check traffic counters
+    CUR_TX=$(cat /sys/class/net/wwan0/statistics/tx_packets 2>/dev/null || echo 0)
+    CUR_RX=$(cat /sys/class/net/wwan0/statistics/rx_packets 2>/dev/null || echo 0)
+
+    # Initialize counters on first run
+    if [ "$LAST_TX" -eq 0 ] && [ "$LAST_RX" -eq 0 ]; then
+        LAST_TX="$CUR_TX"
+        LAST_RX="$CUR_RX"
+        sleep "$CHECK_INTERVAL"
+        continue
+    fi
+
+    DELTA_TX=$((CUR_TX - LAST_TX))
+    DELTA_RX=$((CUR_RX - LAST_RX))
+
+    LAST_TX="$CUR_TX"
+    LAST_RX="$CUR_RX"
+
+    [ "$DELTA_RX" -gt 0 ] && rx_tracking_enabled && mark_rx_seen
+
+    # Voice liveness hold (see voice_alive): no stall accounting while the
+    # modem stays alive for voice, rechecked every voice_hold_secs.  A
+    # downlink packet ends the hold.
+    if [ "$VOICE_HOLD_UNTIL" -gt 0 ] && [ "$DELTA_RX" -gt 0 ]; then
+        logger -t modem-stall-watchdog "Downlink on the data bearer; voice liveness hold ended."
+        VOICE_HOLD_UNTIL=0
+        restore_modem_routes
+    fi
+    if [ "$VOICE_HOLD_UNTIL" -gt 0 ]; then
+        if [ "$NOW" -ge "$VOICE_HOLD_UNTIL" ]; then
+            if voice_alive >/dev/null; then
+                VOICE_HOLD_UNTIL=$((NOW + $(uci -q get modem-watchdog.recovery.voice_hold_secs || echo 300)))
+            else
+                logger -t modem-stall-watchdog "Modem no longer alive for voice (no call, no IMS registration, no live serving cell); stall detection re-armed."
+                VOICE_HOLD_UNTIL=0
+                restore_modem_routes
+            fi
+        fi
+        if [ "$VOICE_HOLD_UNTIL" -gt 0 ]; then
+            if [ "$DROP_ROUTES" = 1 ] && \
+               [ "$(uci -q get modem-watchdog.recovery.drop_default_route || echo 0)" = "1" ] && \
+               other_uplink; then
+                drop_modem_routes
+            else
+                restore_modem_routes
+            fi
+            STALL_COUNT=0
+            PROBE_FAILS=0
+            sleep "$CHECK_INTERVAL"
+            continue
+        fi
+    fi
+
+    # Stall accumulation & keepalive logic:
+    if [ "$DELTA_RX" -gt 0 ]; then
+        # Actual incoming packets received: link healthy, reset stall counter
+        STALL_COUNT=0
+        PROBE_FAILS=0
+    elif [ "$DELTA_TX" -gt 0 ]; then
+        # Outgoing packets sent, but zero incoming packets received: accumulate stall duration
+        STALL_COUNT=$((STALL_COUNT + CHECK_INTERVAL))
+        logger -t modem-stall-watchdog "Unbalanced traffic detected: TX+$DELTA_TX, RX+$DELTA_RX (stall duration: ${STALL_COUNT}s/${STALL_TIMEOUT}s)"
+
+        if [ "$STALL_COUNT" -ge "$STALL_TIMEOUT" ]; then
+            # Verify if connectivity is actually stalled before taking action (non-ping DNS query)
+            if verify_rx_connectivity; then
+                logger -t modem-stall-watchdog "Connectivity probe succeeded and RX incremented; clearing stall counter."
+                STALL_COUNT=0
+                sleep "$CHECK_INTERVAL"
+                continue
+            fi
+        fi
+    else
+        # DELTA_TX == 0 and DELTA_RX == 0: No new packets exchanged during this check interval
+        if [ "$STALL_COUNT" -gt 0 ]; then
+            # A stall is already in progress: continue accumulating stall duration until resolved
+            STALL_COUNT=$((STALL_COUNT + CHECK_INTERVAL))
+            logger -t modem-stall-watchdog "Pending stall continuing: zero RX observed (stall duration: ${STALL_COUNT}s/${STALL_TIMEOUT}s)"
+            if [ "$STALL_COUNT" -ge "$STALL_TIMEOUT" ]; then
+                # Verify if connectivity is actually stalled before taking action
+                if verify_rx_connectivity; then
+                    logger -t modem-stall-watchdog "Connectivity probe succeeded and RX incremented; clearing stall counter."
+                    STALL_COUNT=0
+                    sleep "$CHECK_INTERVAL"
+                    continue
+                fi
+            fi
+        fi
+
+        # 6. Low-overhead Android-equivalent carrier keepalive (Option B: non-ping)
+        # Emulates Android DcTracker DataStallAlarm: refreshes RRC carrier context
+        # during idle periods via standard DNS + QMI NAS telemetry
+        if [ "$KEEPALIVE_ENABLED" = "1" ] && [ ! -f /tmp/disable_modem_keepalive ]; then
+            if [ $((NOW - LAST_KEEPALIVE)) -ge "$KEEPALIVE_INTERVAL" ]; then
+                LAST_KEEPALIVE="$NOW"
+                DNS_SERVER=$(ubus call network.interface.modem status 2>/dev/null | jsonfilter -e '@["dns-server"][0]' 2>/dev/null)
+                [ -z "$DNS_SERVER" ] && DNS_SERVER="8.8.8.8"
+                RX_PRE=$(cat /sys/class/net/wwan0/statistics/rx_packets 2>/dev/null || echo 0)
+                nslookup "${KEEPALIVE_TARGET:-openwrt.org}" "$DNS_SERVER" >/dev/null 2>&1 || true
+                RX_POST=$(cat /sys/class/net/wwan0/statistics/rx_packets 2>/dev/null || echo 0)
+                if [ $((NOW - LAST_KEEPALIVE_LOG)) -ge 60 ]; then
+                    LAST_KEEPALIVE_LOG="$NOW"
+                    if [ "$RX_POST" -gt "$RX_PRE" ]; then
+                        logger -t modem-keepalive "Option B Keepalive: Carrier RRC active (RX: $RX_PRE -> $RX_POST) via DNS to $DNS_SERVER"
+                    else
+                        logger -t modem-keepalive "Option B Keepalive: Carrier RRC probe sent via DNS to $DNS_SERVER"
+                    fi
+                fi
+                [ "$RX_POST" -gt "$RX_PRE" ] && LAST_RX="$RX_POST"
+                LAST_TX=$(cat /sys/class/net/wwan0/statistics/tx_packets 2>/dev/null || echo 0)
+            fi
+        fi
+    fi
+
+    if [ "$STALL_COUNT" -ge "$STALL_TIMEOUT" ]; then
+
+            # Require the connectivity probe to fail PROBE_FAIL_MIN times in a row
+            # before touching the bearer. A single failed probe is not evidence of
+            # a stall - the modem drops the first uplink packet after every idle
+            # period (Doc 147 §5.4). Only a link that is still dead after several
+            # independent, individually-retrying probes is worth escalating on.
+            if verify_rx_connectivity; then
+                logger -t modem-stall-watchdog "Connectivity probe succeeded at the escalation gate; link is healthy, clearing stall counter."
+                PROBE_FAILS=0
+                STALL_COUNT=0
+                sleep "$CHECK_INTERVAL"
+                continue
+            fi
+            PROBE_FAILS=$((PROBE_FAILS + 1))
+            if [ "$PROBE_FAILS" -lt "$PROBE_FAIL_MIN" ]; then
+                logger -t modem-stall-watchdog "Probe failed (${PROBE_FAILS}/${PROBE_FAIL_MIN}) - not escalating yet; a lost first packet after dormancy looks identical to a stall."
+                sleep "$CHECK_INTERVAL"
+                continue
+            fi
+            logger -t modem-stall-watchdog "Probe failed ${PROBE_FAILS} times consecutively; treating as a genuine stall."
+
+            # A voice-only SIM never gets a data downlink; do not restart a
+            # modem that is alive for voice.
+            if VOICE_REASON=$(voice_alive); then
+                VOICE_HOLD_SECS=$(uci -q get modem-watchdog.recovery.voice_hold_secs || echo 300)
+                VOICE_HOLD_UNTIL=$(( $(date +%s) + VOICE_HOLD_SECS ))
+                logger -t modem-stall-watchdog "No downlink on the data bearer but ${VOICE_REASON}; not restarting. Rechecking every ${VOICE_HOLD_SECS}s (logged only on change)."
+                # A data SIM held for a call keeps its routes.
+                DROP_ROUTES=0
+                no_data_service && DROP_ROUTES=1
+                STALL_COUNT=0
+                PROBE_FAILS=0
+                sleep "$CHECK_INTERVAL"
+                continue
+            fi
+
+            # Check cooldown period and attempt limit
+            NOW=$(date +%s)
+            if [ $((NOW - LAST_RECOVERY)) -lt "$COOLDOWN_SECS" ]; then
+                logger -t modem-stall-watchdog "Recovery skipped: within cooldown period ($((NOW - LAST_RECOVERY))s < ${COOLDOWN_SECS}s)"
+                sleep "$CHECK_INTERVAL"
+                continue
+            fi
+
+            if [ "$RECOVERY_FAILED" = "1" ]; then
+                # Recovery already attempted and failed; enforce extended cooldown (300s)
+                if [ $((NOW - LAST_RECOVERY)) -lt "$EXTENDED_COOLDOWN_SECS" ]; then
+                    logger -t modem-stall-watchdog "Recovery halted (persistent zero RX): within extended cooldown ($((NOW - LAST_RECOVERY))s < ${EXTENDED_COOLDOWN_SECS}s)"
+                    sleep "$CHECK_INTERVAL"
+                    continue
+                else
+                    # Reset failure flag after extended cooldown to permit one fresh attempt
+                    RECOVERY_FAILED=0
+                    RECOVERY_ATTEMPTS=0
+                fi
+            fi
+
+            # Execute recovery under shared lock (preserve variables in main shell)
+            exec 200>"$LOCKFILE"
+            flock -x 200
+
+                # 1. Capture comprehensive NAS serving-cell, system, and signal telemetry
+                WDS_DORMANCY=$(qmicli -p -d /dev/wwan0qmi0 --wds-get-dormancy-status 2>/dev/null | awk -F"'" '/Dormancy Status:/ {print $2}')
+                CELL_ID=$(qmicli -p -d /dev/wwan0qmi0 --nas-get-cell-location-info 2>/dev/null | awk -F"'" '/Global Cell ID:/ {print $2}')
+                PHYS_CELL=$(qmicli -p -d /dev/wwan0qmi0 --nas-get-cell-location-info 2>/dev/null | awk -F"'" '/Physical Cell ID:/ {print $2}' | head -n 1)
+                EARFCN=$(qmicli -p -d /dev/wwan0qmi0 --nas-get-cell-location-info 2>/dev/null | awk -F"'" '/Absolute RF Channel Number:/ {print $2}')
+                SIG_RSRP=$(qmicli -p -d /dev/wwan0qmi0 --nas-get-signal-info 2>/dev/null | awk -F"'" '/RSRP:/ {print $2}')
+                SIG_SNR=$(qmicli -p -d /dev/wwan0qmi0 --nas-get-signal-info 2>/dev/null | awk -F"'" '/SNR:/ {print $2}')
+                PREF_PATH=$(qmicli -p -d /dev/wwan0qmi0 --nas-get-system-info 2>/dev/null | awk -F"'" '/Preferred data path:/ {print $2}' | head -n 1)
+                BEARER_ID=$(mmcli -m any --output-keyvalue 2>/dev/null | awk -F': ' '/modem.generic.bearers/ {print $2}' | tr -d ' \r\n')
+
+                logger -t modem-stall-watchdog "User-plane stall confirmed (${STALL_COUNT}s). Telemetry: WDS dormancy='${WDS_DORMANCY:-unknown}', Cell ID='${CELL_ID:-unknown}', PhysCell='${PHYS_CELL:-unknown}', EARFCN='${EARFCN:-unknown}', RSRP='${SIG_RSRP:-unknown}', SNR='${SIG_SNR:-unknown}', PrefDataPath='${PREF_PATH:-unknown}', Bearer='${BEARER_ID:-none}', TX=$CUR_TX, RX=$CUR_RX"
+
+                # 2. Stage 1: Command modem dormancy (wds-go-dormant) to reset traffic channel
+                logger -t modem-stall-watchdog "Stage 1 recovery: executing 'qmicli -p -d /dev/wwan0qmi0 --wds-go-dormant' to reset RRC channel..."
+                GO_DORMANT_RES=$(qmicli -p -d /dev/wwan0qmi0 --wds-go-dormant 2>&1)
+                GO_DORMANT_RC=$?
+                logger -t modem-stall-watchdog "Result of wds-go-dormant: rc=$GO_DORMANT_RC, output='${GO_DORMANT_RES}'"
+                sleep 1
+
+                # Wait for RX recovery after wds-go-dormant cycle
+                WAKE_RECOVERED=0
+                i=0
+                while [ "$i" -lt 6 ]; do
+                    sleep 1
+                    if verify_rx_connectivity; then
+                        WAKE_RECOVERED=1
+                        break
+                    fi
+                    i=$((i + 1))
+                done
+
+                if [ "$WAKE_RECOVERED" -eq 1 ]; then
+                    logger -t modem-stall-watchdog "Stage 1 SUCCESS: RX traffic successfully recovered via wds-go-dormant. No network teardown required."
+                    STALL_COUNT=0
+                    RECOVERY_ATTEMPTS=0
+                    RECOVERY_FAILED=0
+                else
+                    # 3. Stage 2: Emulate Android's data-call deactivation
+                    logger -t modem-stall-watchdog "Stage 1 insufficient (RX remained frozen). Escalating to Stage 2: emulating clean data-call deactivation..."
+
+                    # 3a. Disconnect netifd first to take control and stop auto-restart loop
+                    ubus call network.interface.modem down
+
+                    # Wait for netifd teardown
+                    i=0
+                    while [ "$i" -lt 15 ]; do
+                        st=$(ubus call network.interface.modem status 2>/dev/null)
+                        u=$(echo "$st" | jsonfilter -e '@.up' 2>/dev/null)
+                        p=$(echo "$st" | jsonfilter -e '@.pending' 2>/dev/null)
+                        [ "$u" = "false" ] && [ "$p" = "false" ] && break
+                        sleep 1
+                        i=$((i + 1))
+                    done
+
+                    # 3b. Stop the specific WDS data bearer(s) in ModemManager
+                    INIT_BEARER=$(mmcli -m any --output-keyvalue 2>/dev/null | awk -F': ' '/modem.3gpp.eps.initial-bearer/ {print $2}' | tr -d ' \r\n')
+                    for b in $(mmcli -m any --output-keyvalue 2>/dev/null | grep -o '/org/freedesktop/ModemManager1/Bearer/[0-9]*'); do
+                        if [ -n "$INIT_BEARER" ] && [ "$b" = "$INIT_BEARER" ]; then
+                            continue
+                        fi
+                        logger -t modem-stall-watchdog "Disconnecting specific WDS bearer: $b"
+                        mmcli -b "$b" --disconnect 2>/dev/null || true
+                        # 3c. Delete the old ModemManager bearer object
+                        logger -t modem-stall-watchdog "Deleting obsolete ModemManager bearer: $b"
+                        mmcli -m any --delete-bearer="$b" 2>/dev/null || true
+                    done
+
+                    # 3c-WAIT: Confirm all non-initial bearers are gone from ModemManager's D-Bus
+                    # object tree before calling ifup. Without this, ModemManager may route QMI
+                    # WDS_STOP_NETWORK_RESP to the stale WDS client handle of the old bearer while
+                    # the new bearer is waiting for WDS_START_NETWORK_RESP — the classic "commands
+                    # issued to wrong bearer" stall race condition.
+                    i=0
+                    while [ "$i" -lt 10 ]; do
+                        remaining=$(mmcli -m any --output-keyvalue 2>/dev/null | grep -c '/org/freedesktop/ModemManager1/Bearer/[0-9]*' || echo 0)
+                        init_count=0
+                        [ -n "$INIT_BEARER" ] && init_count=1
+                        expected_max=$init_count
+                        if [ "$remaining" -le "$expected_max" ]; then
+                            logger -t modem-stall-watchdog "All stale bearers removed ($remaining remaining). Proceeding with ifup."
+                            break
+                        fi
+                        logger -t modem-stall-watchdog "Waiting for bearer cleanup ($remaining bearers still active, expect <=$expected_max)..."
+                        sleep 1
+                        i=$((i + 1))
+                    done
+
+                    # 3d. Wait for the old IP/context to disappear
+                    ip -4 addr flush dev wwan0 2>/dev/null || true
+                    sleep 2
+
+                    # 3e. Create exactly one new bearer via netifd
+                    logger -t modem-stall-watchdog "Creating exactly one new bearer via netifd ifup..."
+                    ubus call network.interface.modem up
+
+                    # Wait for netifd bringup
+                    i=0
+                    while [ "$i" -lt 25 ]; do
+                        st=$(ubus call network.interface.modem status 2>/dev/null)
+                        u=$(echo "$st" | jsonfilter -e '@.up' 2>/dev/null)
+                        [ "$u" = "true" ] && break
+                        sleep 1
+                        i=$((i + 1))
+                    done
+
+                    # 3f. Verify RX traffic before declaring recovery
+                    NEW_BEARER=$(mmcli -m any --output-keyvalue 2>/dev/null | awk -F': ' '/modem.generic.bearers/ {print $2}' | tr -d ' \r\n')
+                    NEW_IP=$(ip -4 addr show dev wwan0 2>/dev/null | awk '/inet / {print $2}')
+                    logger -t modem-stall-watchdog "New bearer created: Bearer='${NEW_BEARER:-none}', IP='${NEW_IP:-none}'. Verifying RX traffic..."
+
+                    RX_RESTORED=0
+                    i=0
+                    while [ "$i" -lt 10 ]; do
+                        sleep 1
+                        if verify_rx_connectivity; then
+                            RX_RESTORED=1
+                            break
+                        fi
+                        i=$((i + 1))
+                    done
+
+                    if [ "$RX_RESTORED" -eq 1 ]; then
+                        logger -t modem-stall-watchdog "Stage 2 SUCCESS: RX traffic successfully restored on new bearer ($NEW_BEARER)."
+                        RECOVERY_ATTEMPTS=0
+                        RECOVERY_FAILED=0
+                        STALL_COUNT=0
+                    else
+                        logger -t modem-stall-watchdog "Stage 2 INSUFFICIENT: RF receiver frozen (RX remains 0). Escalating to Stage 3: Remoteproc SSR reset..."
+
+                        # Capture diagnostic snapshot before SSR
+                        {
+                            echo "=== MODEM STALL PRE-SSR DIAGNOSTIC CAPTURE ==="
+                            echo "Timestamp: $(date)"
+                            echo "Uptime: $(uptime)"
+                            echo "--- REMOTECPROC STATE ---"
+                            cat /sys/devices/platform/soc@0/4080000.remoteproc/remoteproc/remoteproc0/state 2>/dev/null
+                            echo "--- WDS PACKET STATISTICS ---"
+                            qmicli -p -d /dev/wwan0qmi0 --wds-get-packet-statistics 2>/dev/null
+                            echo "--- MODEMMANAGER STATUS ---"
+                            mmcli -m any 2>/dev/null
+                        } > /tmp/modem_stall_diagnostics.log 2>&1
+
+                        # Disconnect netifd first
+                        ubus call network.interface.modem down 2>/dev/null || true
+
+                        # Stage 3: remoteproc SSR.
+                        # This is Android parity. Stock bam_dmux.c calls ssrestart_check() ->
+                        # subsystem_restart("modem") from 10 call sites, every one of them an
+                        # A2 power-collapse handshake timeout (UL_WAKEUP_TIMEOUT_MS = 2000).
+                        # Android therefore never lets a failed A2 handshake accumulate - it
+                        # resets the modem instead. Without that, the modem's sleep chain
+                        # stalls in rpm.sync and the firmware's own watchdog kills it with
+                        # "UT detects Q6 PC Voting failure" (surfaced as a2_power.c:1189).
+                        if [ "$(uci -q get modem-watchdog.recovery.ssr_enabled || echo 1)" = "1" ] && [ -w "$MSM_SUBSYS_RESTART" ]; then
+                            logger -t modem-stall-watchdog "Stage 3 recovery: modem restart (stop -> start)..."
+                            modem_restart
+                            logger -t modem-stall-watchdog "Modem restart complete (state=$(cat "$RPROC_STATE" 2>/dev/null)); waiting for modem services..."
+                            sleep 10
+                        else
+                            logger -t modem-stall-watchdog "Stage 3 SSR disabled (modem-watchdog.recovery.ssr_enabled=0 or no restart lever present); preserving state."
+                        fi
+
+                        # Bring the bearer back up explicitly (the interface was taken down above).
+                        ubus call network.interface.modem up 2>/dev/null || true
+
+                        # Wait for netifd bringup (up to 25s)
+                        i=0
+                        while [ "$i" -lt 25 ]; do
+                            st=$(ubus call network.interface.modem status 2>/dev/null)
+                            u=$(echo "$st" | jsonfilter -e '@.up' 2>/dev/null)
+                            [ "$u" = "true" ] && break
+                            sleep 1
+                            i=$((i + 1))
+                        done
+
+                        # Verify RX traffic post-SSR
+                        RX_RESTORED=0
+                        i=0
+                        while [ "$i" -lt 10 ]; do
+                            sleep 1
+                            if verify_rx_connectivity; then
+                                RX_RESTORED=1
+                                break
+                            fi
+                            i=$((i + 1))
+                        done
+
+                        if [ "$RX_RESTORED" -eq 1 ]; then
+                            logger -t modem-stall-watchdog "Stage 3 SUCCESS: Remoteproc SSR restored RX traffic successfully."
+                            RECOVERY_ATTEMPTS=0
+                            RECOVERY_FAILED=0
+                            STALL_COUNT=0
+                        else
+                            RECOVERY_ATTEMPTS=$((RECOVERY_ATTEMPTS + 1))
+                            logger -t modem-stall-watchdog "Stage 3 INSUFFICIENT: RX remains 0 even after SSR (attempt $RECOVERY_ATTEMPTS/$MAX_RECOVERY_ATTEMPTS)."
+                            if [ "$RECOVERY_ATTEMPTS" -ge "$MAX_RECOVERY_ATTEMPTS" ]; then
+                                RECOVERY_FAILED=1
+                                logger -t modem-stall-watchdog "HALTING further recovery attempts to prevent churn. Preserving diagnostic telemetry."
+                            fi
+                        fi
+                    fi
+                fi
+            flock -u 200
+
+            LAST_RECOVERY=$(date +%s)
+            LAST_TX=$(cat /sys/class/net/wwan0/statistics/tx_packets 2>/dev/null || echo 0)
+            LAST_RX=$(cat /sys/class/net/wwan0/statistics/rx_packets 2>/dev/null || echo 0)
+            STALL_COUNT=0
+            PROBE_FAILS=0
+            sleep 5
+        fi
+
+    sleep "$CHECK_INTERVAL"
+done

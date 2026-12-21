@@ -1,0 +1,31 @@
+#!/bin/sh
+
+#
+# Enable the LED monitor services on boards that expose the lamps they drive.
+# The names differ per board, so probe rather than assume:
+#
+#   mifib-v12   green:wan / red:wan (signal), green:wlan / red:wlan (Wi-Fi),
+#               green:bat / red:bat (battery)
+#   HMU05       red:power (no signal pair, no battery pack)
+#
+# A monitor whose LEDs are absent simply does nothing, so enabling it is safe.
+#
+
+if [ -d /sys/class/leds/green:wan ] || [ -d /sys/class/leds/green:wlan ]; then
+    [ -x /etc/init.d/modem-led-monitor ] &&
+        /etc/init.d/modem-led-monitor enable
+
+    [ -x /etc/init.d/wifi-led-monitor ] &&
+        /etc/init.d/wifi-led-monitor enable
+fi
+
+# Battery services are not enabled here: they ship in luci-app-battery, which
+# only the battery-equipped boards (mf800b, mifib-v12) install.  That package's
+# init scripts are enabled automatically by default_postinst when it is installed.
+
+# Modem bearer watchdog: the mobility / handover-safe profile (auto_mobile is ON
+# by default in /etc/config/modem-watchdog) is only active once the service runs.
+[ -x /etc/init.d/modem-bearer-watchdog ] &&
+    /etc/init.d/modem-bearer-watchdog enable
+
+exit 0
