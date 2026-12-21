@@ -12,4 +12,12 @@
 # already guards the missing-fstab case, so drop the incompatible one.
 rm -f package/system/fstools/patches/0300-block-dont-log-error-when-fstab-missing.patch
 
+# devices/common/diy.sh removes the telephony feed, but the ufi003 image ships
+# ufi-voice-asterisk, which depends on asterisk (telephony feed).  Restore the
+# feed at the OpenWrt v25.12.7 pin and install it so defconfig can resolve the
+# asterisk packages the image needs.
+echo "src-git telephony https://github.com/openwrt/telephony.git^c58ec5a6703966dcccb53d0919698c8aba3a9ef5" >> feeds.conf.default
+./scripts/feeds update telephony >/dev/null
+./scripts/feeds install -a -p telephony >/dev/null
+
 echo "msm89xx_msm8916: device diy.sh done (target=msm89xx, profile=generic-ufi003-mb-v02)"
