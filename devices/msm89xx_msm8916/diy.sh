@@ -6,4 +6,10 @@
 # diy/ tree, which the workflow copies over the openwrt tree right after this
 # script.  OpenWrt source patches live in patches/ and are applied by the
 # workflow's "Apply patches" step.
+# devices/common/diy.sh downloads an fstools patch (0300-block-dont-log-error-when-fstab-missing)
+# from openwrt/fstools master; it does not apply to the fstools 2026.05.23 shipped
+# with OpenWrt v25.12.7.  Our own 0001-block-skip-nonexistent-fstab patch in diy/
+# already guards the missing-fstab case, so drop the incompatible one.
+rm -f package/system/fstools/patches/0300-block-dont-log-error-when-fstab-missing.patch
+
 echo "msm89xx_msm8916: device diy.sh done (target=msm89xx, profile=generic-ufi003-mb-v02)"
