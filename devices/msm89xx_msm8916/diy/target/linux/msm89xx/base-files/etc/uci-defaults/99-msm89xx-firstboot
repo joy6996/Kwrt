@@ -56,6 +56,11 @@ EOF
 # Configure USB Gadget (CDC NCM Ethernet)
 ###############################################################################
 
+# The ACM function is shipped in raw-TTY mode (shell='0').  OpenWrt's
+# login.sh executes `login -f root` while system.@system[0].ttylogin is not 1,
+# so an ACM shell would give every USB host a passwordless root shell.  To opt
+# in later, set a root password and system.@system[0].ttylogin='1' first;
+# usb-gadget.sh refuses to start the ACM shell until then.
 uci -q batch << 'EOF'
 set usbgadget.usb=device
 set usbgadget.usb.enabled='1'
@@ -71,7 +76,7 @@ set usbgadget.ncm.description='CDC NCM ethernet (Best Performance)'
 set usbgadget.acm=function
 set usbgadget.acm.enabled='1'
 set usbgadget.acm.description='Serial console'
-set usbgadget.acm.shell='1'
+set usbgadget.acm.shell='0'
 EOF
 
 ###############################################################################

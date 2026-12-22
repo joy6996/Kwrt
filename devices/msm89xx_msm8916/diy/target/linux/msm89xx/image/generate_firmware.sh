@@ -7,6 +7,17 @@
 set -euo pipefail
 
 OUT_FILE="${1:-uz801v3-firmware.zip}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+###############################################################################
+# Pinned third-party inputs (reproducible, integrity-checked boot chain)
+###############################################################################
+
+QHYPSTUB_COMMIT="fca3c513b6fb5e5b8fabae21dac1f4a5c0b51bc6"
+LK2ND_COMMIT="de1b35f4bf19b2ea47339fa30e2fd54ca4d0cfca"
+QTESTSIGN_COMMIT="0eef3b552b1ada848f22bad38ab2e40407307c5b"
+FWZIP_URL="https://github.com/Mio-sha512/openstick-stuff/raw/672c139734f42b0d3bbaa0f21038943a998511ac/builder-stuff/dragonboard-410c-bootloader-emmc-linux-176.zip"
+FWZIP_SHA256="a37c4e82a970ae2350fcfc7180559caf1dc3928e7c169316fe4ab899b7d305ad"
 
 ###############################################################################
 # Temporary working directory
@@ -116,16 +127,47 @@ echo "[+] Found aarch64 assembler: $(command -v ${AARCH64_AS})"
 echo "[+] Found arm toolchain: $(command -v ${ARM_CROSS}gcc)"
 
 ###############################################################################
-# Repository cache
+# Bootloader patch self-check
 ###############################################################################
 
-for repo in qhypstub:qhypstub lk2nd:lk2nd qtestsign:qtestsign; do
+verify_aboot_markers() {
+    local bin="$1"
+    local marker
 
-    name="${repo%:*}"
-    dir="${repo#*:}"
+    if [ ! -f "$bin" ]; then
+        echo "[!] Error: missing aboot binary: $bin" >&2
+        exit 1
+    fi
 
-    CACHE_DIR="$DL_DIR/$dir"
-    BUILD_DIR="$BUILDDIR/$dir"
+    for marker in "boot failover count" "rebooting the device - recovery"; do
+        if ! grep -aqF -- "$marker" "$bin"; then
+            echo "[!] Error: $bin lacks expected lk2nd patch marker: $marker" >&2
+            exit 1
+        fi
+    done
+}
+
+###############################################################################
+# Repository cache (checked out to pinned commits)
+###############################################################################
+
+case_commit() {
+    case "$1" in
+        qhypstub) echo "$QHYPSTUB_COMMIT" ;;
+        lk2nd) echo "$LK2ND_COMMIT" ;;
+        qtestsign) echo "$QTESTSIGN_COMMIT" ;;
+        *)
+            echo "[!] Error: no pinned commit configured for repository $1" >&2
+            exit 1
+            ;;
+    esac
+}
+
+for name in qhypstub lk2nd qtestsign; do
+
+    pin="$(case_commit "$name")"
+    CACHE_DIR="$DL_DIR/$name"
+    BUILD_DIR="$BUILDDIR/$name"
 
     if [ ! -d "$CACHE_DIR/.git" ] || \
        ! git -C "$CACHE_DIR" rev-parse \
@@ -144,6 +186,25 @@ for repo in qhypstub:qhypstub lk2nd:lk2nd qtestsign:qtestsign; do
         echo "[+] Using cached $name"
 
     fi
+
+    # A cached clone is only reusable after checking out and verifying the
+    # pinned commit.  Fetch the pin if an older cache predates it.
+    if ! git -C "$CACHE_DIR" cat-file -e "${pin}^{commit}" 2>/dev/null; then
+        echo "[+] Fetching pinned commit for $name..."
+        git -C "$CACHE_DIR" fetch --tags --force origin || true
+        if ! git -C "$CACHE_DIR" cat-file -e "${pin}^{commit}" 2>/dev/null; then
+            git -C "$CACHE_DIR" fetch --depth 1 origin "$pin"
+        fi
+    fi
+
+    git -C "$CACHE_DIR" checkout --detach --force "$pin"
+
+    actual="$(git -C "$CACHE_DIR" rev-parse HEAD)"
+    if [ "$actual" != "$pin" ]; then
+        echo "[!] Error: $name HEAD $actual does not match pinned $pin" >&2
+        exit 1
+    fi
+    echo "[+] $name at pinned commit $pin"
 
     rm -rf "$BUILD_DIR"
 
@@ -194,15 +255,27 @@ if [ ! -f "$BUILDDIR/lk2nd/build-lk1st-msm8916/emmc_appsboot.mbn" ]; then
 (
     cd "$BUILDDIR/lk2nd"
 
-    # Project patches (recovery key GPIO + boot-failover counter).
-    LK2ND_PATCHES="$(dirname "$TOPDIR")/msm89xx/image/lk2nd-patches"
-    if [ -d "$LK2ND_PATCHES" ]; then
-        for p in "$LK2ND_PATCHES"/*.patch; do
-            [ -f "$p" ] || continue
-            echo "[+] Applying $(basename "$p")"
-            patch -p1 --forward < "$p"
-        done
+    # Project patches (recovery key GPIO + boot-failover counter).  Resolve
+    # them relative to this script: the KWRT layout keeps the patches beside
+    # generate_firmware.sh under devices/.../diy/target/linux/msm89xx/image/.
+    LK2ND_PATCHES="$SCRIPT_DIR/lk2nd-patches"
+    if [ ! -d "$LK2ND_PATCHES" ]; then
+        echo "[!] Error: lk2nd patch directory not found: $LK2ND_PATCHES" >&2
+        exit 1
     fi
+    shopt -s nullglob
+    LK2ND_PATCH_FILES=("$LK2ND_PATCHES"/*.patch)
+    if [ "${#LK2ND_PATCH_FILES[@]}" -eq 0 ]; then
+        echo "[!] Error: no lk2nd patches found in $LK2ND_PATCHES" >&2
+        exit 1
+    fi
+    for p in "${LK2ND_PATCH_FILES[@]}"; do
+        echo "[+] Applying $(basename "$p")"
+        if ! patch -p1 --forward --batch < "$p"; then
+            echo "[!] Error: failed to apply lk2nd patch $(basename "$p")" >&2
+            exit 1
+        fi
+    done
 
     # --- Per-board recovery-key selection -------------------------------------
     # The recovery key is the GPIO lk2nd samples at power-on to decide whether
@@ -282,6 +355,14 @@ if [ ! -f "$BUILDDIR/lk2nd/build-lk1st-msm8916/emmc_appsboot.mbn" ]; then
         TOOLCHAIN_PREFIX="$ARM_CROSS" \
         lk1st-msm8916
 
+    # The recovery-key code is only compiled for boards that inject
+    # RECOVERY_KEY_GPIO; verify its marker when that path was requested.
+    if [ -n "${RECOVERY_KEY_GPIO:-}" ] && \
+       ! grep -aqF -- "recovery key pressed" \
+            "$BUILDDIR/lk2nd/build-lk1st-msm8916/emmc_appsboot.mbn"; then
+        echo "[!] Error: lk2nd aboot lacks the recovery key marker" >&2
+        exit 1
+    fi
 )
 
 else
@@ -289,6 +370,9 @@ else
     echo "[+] lk2nd already compiled"
 
 fi
+
+# Verify the patches actually landed in the compiled bootloader before signing.
+verify_aboot_markers "$BUILDDIR/lk2nd/build-lk1st-msm8916/emmc_appsboot.mbn"
 
 ###############################################################################
 # Output directory
@@ -304,19 +388,35 @@ mkdir -p "$OUTDIR"
 
 FWZIP="$DL_DIR/dragonboard-410c-bootloader-emmc-linux-176.zip"
 
-if [ ! -f "$FWZIP" ]; then
+verify_fwzip() {
+    echo "$FWZIP_SHA256  $1" | sha256sum -c - >/dev/null 2>&1
+}
+
+if [ ! -f "$FWZIP" ] || ! verify_fwzip "$FWZIP"; then
+
+    if [ -f "$FWZIP" ]; then
+        echo "[!] Cached Qualcomm firmware checksum mismatch; re-downloading..." >&2
+        rm -f "$FWZIP"
+    fi
 
     echo "[+] Downloading Qualcomm firmware..."
 
-    wget \
-        -q \
-        --show-progress \
-        -O "$FWZIP" \
-        "https://github.com/Mio-sha512/openstick-stuff/raw/refs/heads/main/builder-stuff/dragonboard-410c-bootloader-emmc-linux-176.zip"
+    rm -f "$FWZIP.part"
+    if ! wget -q -O "$FWZIP.part" "$FWZIP_URL"; then
+        rm -f "$FWZIP.part"
+        echo "[!] Error: failed to download Qualcomm firmware" >&2
+        exit 1
+    fi
+    if ! echo "$FWZIP_SHA256  $FWZIP.part" | sha256sum -c -; then
+        rm -f "$FWZIP.part"
+        echo "[!] Error: Qualcomm firmware SHA-256 mismatch" >&2
+        exit 1
+    fi
+    mv -f "$FWZIP.part" "$FWZIP"
 
 else
 
-    echo "[+] Using cached Qualcomm firmware"
+    echo "[+] Using cached Qualcomm firmware (sha256 verified)"
 
 fi
 
@@ -349,6 +449,8 @@ python3 \
     "$BUILDDIR/lk2nd/build-lk1st-msm8916/emmc_appsboot.mbn" \
     -o "$OUTDIR/aboot.mbn"
 
+verify_aboot_markers "$OUTDIR/aboot.mbn"
+
 ###############################################################################
 # Create firmware ZIP
 ###############################################################################
@@ -358,9 +460,22 @@ echo "[+] Creating firmware package..."
 (
     cd "$OUTDIR"
 
+    ZIP_NAME="$(basename "$OUT_FILE")"
     zip -9 \
-        "$(basename "$OUT_FILE")" \
+        "$ZIP_NAME" \
         *.mbn
+
+    # The zip is the artifact that reaches flash.sh; verify it is readable and
+    # contains exactly the five signed boot-chain members.
+    unzip -t "$ZIP_NAME" >/dev/null
+    EXPECTED_MEMBERS="aboot.mbn hyp.mbn rpm.mbn sbl1.mbn tz.mbn"
+    ACTUAL_MEMBERS="$(unzip -Z1 "$ZIP_NAME" | sort | tr '\n' ' ' | sed 's/ $//')"
+    if [ "$ACTUAL_MEMBERS" != "$EXPECTED_MEMBERS" ]; then
+        echo "[!] Error: firmware zip members mismatch" >&2
+        echo "    expected: $EXPECTED_MEMBERS" >&2
+        echo "    actual:   $ACTUAL_MEMBERS" >&2
+        exit 1
+    fi
 )
 
 ###############################################################################
@@ -374,6 +489,11 @@ mkdir -p "$DEST_DIR"
 mv -f \
     "$OUTDIR/$(basename "$OUT_FILE")" \
     "$OUT_FILE"
+
+[ -s "$OUT_FILE" ] || {
+    echo "[!] Error: output file missing or empty: $OUT_FILE" >&2
+    exit 1
+}
 
 ###############################################################################
 # Done

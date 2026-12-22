@@ -178,10 +178,20 @@ uci commit usbgadget
 
 ### Serial Console (ACM)
 
-#### Enable Serial Console with Login Shell
+The shipped default is **raw TTY** (`option shell '0'`): the USB port does not
+expose an automatic root shell. OpenWrt's `login.sh` runs `login -f root`
+whenever `system.@system[0].ttylogin` is not `1`, so an ACM shell without that
+setting is a passwordless root shell. `usb-gadget` refuses to start the ACM
+shell unless `ttylogin=1`.
+
+#### Enable Serial Console with Login Shell (opt-in; set a root password)
 
 ```bash
-# Enable ACM with shell access
+# Require login on the tty and make sure root has a password first.
+uci set system.@system[0].ttylogin='1'
+uci commit system
+
+# Enable ACM with login prompt
 uci set usbgadget.acm.enabled='1'
 uci set usbgadget.acm.shell='1'
 uci commit usbgadget
@@ -203,7 +213,7 @@ discipline in its default canonical/echo state, and the host then echoes the
 device's output straight back into it -- the console appears to eat its own
 banner.
 
-#### Enable Raw TTY (No Shell)
+#### Enable Raw TTY (No Shell, default)
 
 ```bash
 # Enable ACM without shell (raw serial port)
@@ -287,6 +297,11 @@ uci commit usbgadget
 ```
 
 Provides both network access and serial console on the same USB connection.
+
+> **Login required:** `acm.shell='1'` starts an OpenWrt login prompt only when
+> `system.@system[0].ttylogin='1'` and root has a password. Otherwise
+> `usb-gadget` refuses to start the shell and ACM stays a raw TTY (see
+> [Serial Console (ACM)](#serial-console-acm)).
 
 ### Scenario 4: USB Storage + Network
 
@@ -429,9 +444,8 @@ This will recreate the config with default values.
 
 **"No UDC device found"**
 - USB gadget kernel support not enabled
-- Install: 
+- Install:
   - `opkg install kmod-usb-gadget kmod-usb-configfs`
-  - `apk add kmod-usb-gadget kmod-usb-configfs`
 
 **"ttyGS0 not found"**
 - ACM function takes ~10 seconds to initialize

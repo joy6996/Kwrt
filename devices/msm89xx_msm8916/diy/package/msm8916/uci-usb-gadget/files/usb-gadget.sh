@@ -75,7 +75,9 @@ load_config() {
     config_get_bool CFG_UMS ums enabled 0
     
     # ACM options
-    config_get_bool CFG_ACM_SHELL acm shell 1
+    # Raw TTY by default: an ACM shell without system.@system[0].ttylogin=1
+    # would be a passwordless root shell (login.sh runs `login -f root`).
+    config_get_bool CFG_ACM_SHELL acm shell 0
     
     # UMS options
     config_get CFG_UMS_IMAGE ums image_path "/var/lib/usb-gadget/storage.img"
@@ -300,7 +302,7 @@ setup_acm() {
     ln -sf "$func" "${CFG_CONFIG_PATH}/"
     
     if [ "$CFG_ACM_SHELL" = "1" ]; then
-        log "Serial shell on ttyGS0 enabled (started once the UDC is bound)"
+        log "Serial shell on ttyGS0 requested (needs ttylogin=1; starts once UDC is bound)"
     else
         log "ACM in raw TTY mode (no shell)"
     fi
@@ -393,8 +395,10 @@ acm_console_start() {
         set +e
         while :; do
             if [ -c /dev/ttyGS0 ]; then
-                # login.sh, not a bare shell: it keeps the ttylogin policy and
-                # the root password check the inittab entry had.
+                # login.sh, not a bare shell: with system.@system[0].ttylogin=1
+                # it asks for the root password.  With ttylogin=0 it would
+                # exec `login -f root` (passwordless root), so setup_gadget
+                # refuses to start the shell unless ttylogin=1.
                 #
                 # In a subshell of its own: ash does not restore the loop's
                 # stdio after this redirection, and a loop holding the tty is
@@ -673,7 +677,11 @@ setup_gadget() {
     
     # /dev/ttyGS0 exists only now, so the console cannot be started earlier.
     if [ "$CFG_ACM" = "1" ] && [ "$CFG_ACM_SHELL" = "1" ]; then
-        acm_console_start
+        if [ "$(uci -q get system.@system[0].ttylogin)" = "1" ]; then
+            acm_console_start
+        else
+            log "Refusing to start ACM shell: system.@system[0].ttylogin is not 1, so OpenWrt login.sh would log in as root without a password. Set a root password and ttylogin=1, or set usbgadget.acm.shell=0."
+        fi
     fi
     
     # Configure network

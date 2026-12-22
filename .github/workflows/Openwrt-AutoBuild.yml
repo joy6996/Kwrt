@@ -17,16 +17,15 @@ on:
         default: 'msm89xx_msm8916'
   repository_dispatch:
 
+# Least privilege for GITHUB_TOKEN; release/notification actions use an
+# explicit repository secret token instead.
+permissions:
+  contents: read
+
 env:
   REPO_TOKEN: ${{ secrets.TOKEN_KIDDIN9 }}
-  PPPOE_USERNAME: ${{ secrets.PPPOE_USERNAME }}
-  PPPOE_PASSWD: ${{ secrets.PPPOE_PASSWD }}
-  SCKEY: ${{ secrets.SCKEY }}
   TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-  TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
   SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-  DOCKER_ID: ${{ secrets.DOCKER_ID }}
-  DOCKER_PASSWD: ${{ secrets.DOCKER_PASSWD }}
   TZ: Asia/Shanghai
 
 jobs:
@@ -41,9 +40,24 @@ jobs:
         
     steps:
     - name: Checkout
-      uses: actions/checkout@main
+      uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # main
       with:
           fetch-depth: 0
+
+    - name: Validate target
+      env:
+        TARGET: ${{ matrix.target }}
+      run: |
+        set -euo pipefail
+        if [[ ! "$TARGET" =~ ^[a-z0-9_]+$ ]] || [[ "$TARGET" == *".."* ]]; then
+          echo "::error::Invalid target '$TARGET': must match ^[a-z0-9_]+$"
+          exit 1
+        fi
+        if [ "$TARGET" = "common" ] || [ ! -f "devices/$TARGET/settings.ini" ] || [ ! -f "devices/$TARGET/.config" ]; then
+          echo "::error::Target '$TARGET' is not a buildable device (requires devices/$TARGET/settings.ini and .config)"
+          exit 1
+        fi
+        echo "Validated target: $TARGET"
 
     # - name: Set up secret file
       # run: |
@@ -51,37 +65,41 @@ jobs:
         # echo ${{ secrets.TELEGRAM_TOKEN }} | sed 's/./& /g'
 
     - name: Load Settings.ini
+      env:
+        TARGET: ${{ matrix.target }}
       run: |
-        echo ${{matrix.target}}
-        source "${{ github.workspace }}/devices/common/settings.ini"
-        if [ -f "devices/${{matrix.target}}/settings.ini" ]; then
-          source "${{ github.workspace }}/devices/${{matrix.target}}/settings.ini"
+        echo "$TARGET"
+        source "$GITHUB_WORKSPACE/devices/common/settings.ini"
+        if [ -f "devices/$TARGET/settings.ini" ]; then
+          source "$GITHUB_WORKSPACE/devices/$TARGET/settings.ini"
         fi
-        echo "REPO_URL=${REPO_URL}" >> $GITHUB_ENV
-        echo "REPO_BRANCH=${REPO_BRANCH}" >> $GITHUB_ENV
-        echo "CONFIG_FILE=${CONFIG_FILE}" >> $GITHUB_ENV
-        echo "DIY_SH=${DIY_SH}" >> $GITHUB_ENV
-        echo "FREE_UP_DISK=${FREE_UP_DISK}" >> $GITHUB_ENV
-        echo "UPLOAD_BIN_DIR_FOR_ARTIFACT=${UPLOAD_BIN_DIR_FOR_ARTIFACT}" >> $GITHUB_ENV
-        echo "UPLOAD_FIRMWARE_FOR_ARTIFACT=${UPLOAD_FIRMWARE_FOR_ARTIFACT}" >> $GITHUB_ENV
-        echo "UPLOAD_FIRMWARE_FOR_RELEASE=${UPLOAD_FIRMWARE_FOR_RELEASE}" >> $GITHUB_ENV
-        echo "UPLOAD_FIRMWARE_TO_COWTRANSFER=${UPLOAD_FIRMWARE_TO_COWTRANSFER}" >> $GITHUB_ENV
-        echo "UPLOAD_FIRMWARE_TO_WETRANSFER=${UPLOAD_FIRMWARE_TO_WETRANSFER}" >> $GITHUB_ENV
+        echo "REPO_URL=${REPO_URL}" >> "$GITHUB_ENV"
+        echo "REPO_BRANCH=${REPO_BRANCH}" >> "$GITHUB_ENV"
+        echo "CONFIG_FILE=${CONFIG_FILE}" >> "$GITHUB_ENV"
+        echo "DIY_SH=${DIY_SH}" >> "$GITHUB_ENV"
+        echo "FREE_UP_DISK=${FREE_UP_DISK}" >> "$GITHUB_ENV"
+        echo "UPLOAD_BIN_DIR_FOR_ARTIFACT=${UPLOAD_BIN_DIR_FOR_ARTIFACT}" >> "$GITHUB_ENV"
+        echo "UPLOAD_FIRMWARE_FOR_ARTIFACT=${UPLOAD_FIRMWARE_FOR_ARTIFACT}" >> "$GITHUB_ENV"
+        echo "UPLOAD_FIRMWARE_FOR_RELEASE=${UPLOAD_FIRMWARE_FOR_RELEASE}" >> "$GITHUB_ENV"
+        echo "UPLOAD_FIRMWARE_TO_COWTRANSFER=${UPLOAD_FIRMWARE_TO_COWTRANSFER}" >> "$GITHUB_ENV"
+        echo "UPLOAD_FIRMWARE_TO_WETRANSFER=${UPLOAD_FIRMWARE_TO_WETRANSFER}" >> "$GITHUB_ENV"
 
     - name: Trigger Packages Update
       continue-on-error: true
       if: contains(github.event.action, 'pkg')
+      env:
+        REPO_TOKEN: ${{ secrets.TOKEN_KIDDIN9 }}
       run: |
-        status=$(curl -H "Authorization: token ${{ secrets.TOKEN_KIDDIN9 }}" -s "https://api.github.com/repos/kiddin9/op-packages/actions/runs" | jq -r '.workflow_runs[0].status')
+        status=$(curl -fsS -H "Authorization: token $REPO_TOKEN" "https://api.github.com/repos/kiddin9/op-packages/actions/runs" | jq -r '.workflow_runs[0].status')
         if [[ "$status" == "completed" ]]; then
-          curl -X POST https://api.github.com/repos/kiddin9/op-packages/dispatches \
+          curl -fsS -X POST https://api.github.com/repos/kiddin9/op-packages/dispatches \
             -H "Accept: application/vnd.github.everest-preview+json" \
-            -H "Authorization: token ${{ secrets.TOKEN_KIDDIN9 }}" \
+            -H "Authorization: token $REPO_TOKEN" \
           --data '{"event_type": "update"}'
         fi
 
     - name: Free disk space
-      uses: coder-xiaomo/free-disk-space@main
+      uses: coder-xiaomo/free-disk-space@20bfc7937f5519190924e19e80c2061d03743e01 # main
       with:
         tool-cache: false
         android: true
@@ -106,9 +124,14 @@ jobs:
         sudo -E apt-get -qq clean
         # Ubuntu 24.04's mkbootimg (34.0.4) imports a gki module the package does
         # not ship; install jammy's standalone mkbootimg script ahead of it.
+        # mkbootimg_10.0.0+r36-9_all.deb (jammy) SHA-256:
+        # 63a21af69fd622fb1261f9a12375007ca48613830d9a9bf8436721e56886c2c9
         curl -fsSL -o /tmp/mkbootimg.deb "https://archive.ubuntu.com/ubuntu/pool/universe/a/android-platform-system-core/mkbootimg_10.0.0%2Br36-9_all.deb"
+        echo "63a21af69fd622fb1261f9a12375007ca48613830d9a9bf8436721e56886c2c9  /tmp/mkbootimg.deb" | sha256sum -c -
+        rm -rf /tmp/mkbootimg-deb
         dpkg-deb -x /tmp/mkbootimg.deb /tmp/mkbootimg-deb
         sudo install -m 0755 /tmp/mkbootimg-deb/usr/bin/mkbootimg /usr/local/bin/mkbootimg
+        rm -rf /tmp/mkbootimg.deb /tmp/mkbootimg-deb
         command -v mkbootimg
         sudo timedatectl set-timezone "Asia/Shanghai"
         git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -116,11 +139,13 @@ jobs:
 
     - name: Get current date
       id: date
+      env:
+        EVENT_ACTION: ${{ github.event.action }}
       run: |
-        echo "date=$(date +'%m/%d_%Y_%H/%M')" >> $GITHUB_ENV
-        echo "date2=$(date +'%m/%d %Y')" >> $GITHUB_ENV
-        VERSION="$(echo "${{github.event.action}}" | grep -Eo " [0-9.]+" | sed -e 's/ //')" || true
-        [ "$VERSION" ] && echo "VERSION=$VERSION" >> $GITHUB_ENV || echo "VERSION=$(date +'%m.%d')" >> $GITHUB_ENV
+        echo "date=$(date +'%m/%d_%Y_%H/%M')" >> "$GITHUB_ENV"
+        echo "date2=$(date +'%m/%d %Y')" >> "$GITHUB_ENV"
+        VERSION="$(echo "$EVENT_ACTION" | grep -Eo " [0-9.]+" | sed -e 's/ //')" || true
+        [ "$VERSION" ] && echo "VERSION=$VERSION" >> "$GITHUB_ENV" || echo "VERSION=$(date +'%m.%d')" >> "$GITHUB_ENV"
 
     - name: Clone source code
       run: |
@@ -141,6 +166,8 @@ jobs:
         sudo ln -sf openwrt/staging_dir /mnt/openwrt/staging_dir
 
     - name: Load custom configuration
+      env:
+        TARGET: ${{ matrix.target }}
       run: |
         function git_clone_path() {
           trap 'rm -rf "$tmpdir"' EXIT
@@ -154,52 +181,56 @@ jobs:
           else
           git clone --filter=blob:none --sparse "$rurl" "$tmpdir"
           cd "$tmpdir"
-          git checkout $branch
+          git checkout "$branch"
           fi
           if [ "$?" != 0 ]; then
             echo "error on $rurl"
             exit 1
           fi
           git sparse-checkout init --cone
-          git sparse-checkout set $@
-          [[ "$mv" != "mv" ]] && cp -rn ./* $rootdir/ || mv -n $@/* $rootdir/$@/
-          cd $rootdir
+          git sparse-checkout set "$@"
+          [[ "$mv" != "mv" ]] && cp -rn ./* "$rootdir/" || mv -n "$@"/* "$rootdir/$@/"
+          cd "$rootdir"
           }
         export -f git_clone_path
         mkdir -p openwrt
         cp -rf devices/common/. openwrt/
-        cp -rf devices/${{matrix.target}}/. openwrt/
+        cp -rf "devices/$TARGET/." openwrt/
         cp -rf devices openwrt/
         cd openwrt
-        chmod +x devices/common/$DIY_SH
+        chmod +x "devices/common/$DIY_SH"
         /bin/bash "devices/common/$DIY_SH"
-        cp -f devices/common/$CONFIG_FILE .config
-        if [ -f "devices/${{matrix.target}}/$CONFIG_FILE" ]; then
+        cp -f "devices/common/$CONFIG_FILE" .config
+        if [ -f "devices/$TARGET/$CONFIG_FILE" ]; then
           echo >> .config
-          cat devices/${{matrix.target}}/$CONFIG_FILE >> .config
+          cat "devices/$TARGET/$CONFIG_FILE" >> .config
         fi
-        if [ -f "devices/${{matrix.target}}/$DIY_SH" ]; then
-          chmod +x devices/${{matrix.target}}/$DIY_SH
-          echo "/bin/bash devices/${{matrix.target}}/$DIY_SH"
-          /bin/bash "devices/${{matrix.target}}/$DIY_SH"
+        if [ -f "devices/$TARGET/$DIY_SH" ]; then
+          chmod +x "devices/$TARGET/$DIY_SH"
+          echo "/bin/bash devices/$TARGET/$DIY_SH"
+          /bin/bash "devices/$TARGET/$DIY_SH"
         fi
         cp -Rf ./diy/* ./ || true
 
     - name: Apply patches
+      env:
+        TARGET: ${{ matrix.target }}
       run: |
         cd openwrt
-        cp -rn devices/common/patches devices/${{matrix.target}}/
-          if [ -n "$(ls -A devices/${{matrix.target}}/*.bin.patch 2>/dev/null)" ]; then
-            git apply devices/${{matrix.target}}/patches/*.bin.patch
-          fi
-          find "devices/${{matrix.target}}/patches" -maxdepth 1 -type f -name '*.revert.patch' -print0 | sort -z | xargs -I % -t -0 -n 1 sh -c "patch -d './' -R --no-backup-if-mismatch -p1 -F 1 -i '%'"
-          find "devices/${{matrix.target}}/patches" -maxdepth 1 -type f -name '*.patch' ! -name '*.revert.patch' ! -name '*.bin.patch' -print0 | sort -z | xargs -I % -t -0 -n 1 sh -c "patch -d './' --no-backup-if-mismatch -p1 -F 1 -i '%'"
+        cp -rn devices/common/patches "devices/$TARGET/"
+        if [ -n "$(ls -A "devices/$TARGET"/*.bin.patch 2>/dev/null)" ]; then
+          git apply "devices/$TARGET"/patches/*.bin.patch
+        fi
+        find "devices/$TARGET/patches" -maxdepth 1 -type f -name '*.revert.patch' -print0 | sort -z | xargs -I % -t -0 -n 1 sh -c "patch -d './' -R --no-backup-if-mismatch -p1 -F 1 -i '%'"
+        find "devices/$TARGET/patches" -maxdepth 1 -type f -name '*.patch' ! -name '*.revert.patch' ! -name '*.bin.patch' -print0 | sort -z | xargs -I % -t -0 -n 1 sh -c "patch -d './' --no-backup-if-mismatch -p1 -F 1 -i '%'"
 
     - name: Defconfig
+      env:
+        TARGET: ${{ matrix.target }}
       run: |
         cd openwrt
         make defconfig
-        if [[ ! "${{matrix.target}}" =~ (amlogic_meson8b|armsr_armv8|bcm27xx_*|rockchip_armv8|sunxi_*|x86_*|siflower_*|msm89xx_*) ]]; then
+        if [[ ! "$TARGET" =~ (amlogic_meson8b|armsr_armv8|bcm27xx_*|rockchip_armv8|sunxi_*|x86_*|siflower_*|msm89xx_*) ]]; then
         sed -n '/# Wireless Drivers/,/# end of Wireless Drivers/p' .config | sed -e 's/=m/=n/' >>.config
         sed -i "s/\(kmod-qca.*\)=m/\1=n/" .config
         make defconfig
@@ -208,9 +239,17 @@ jobs:
 
     - name: Prepare Cache Action
       run: |
-        git clone --depth 1 https://github.com/stupidloud/cachewrtbuild.git .github/actions/cachewrtbuild
-        sed -i 's/post-if:.*/post-if: "!cancelled() \&\& env.SAVE_CACHE == '\''true'\''"/' .github/actions/cachewrtbuild/action.yml
-        grep "post-if" .github/actions/cachewrtbuild/action.yml
+        set -euo pipefail
+        CACHEWRTBUILD_COMMIT="b729f807837dbc3455d02fd35192660d9b662121"
+        CACHE_ACTION_DIR=".github/actions/cachewrtbuild"
+        rm -rf "$CACHE_ACTION_DIR"
+        git init -q "$CACHE_ACTION_DIR"
+        git -C "$CACHE_ACTION_DIR" remote add origin https://github.com/stupidloud/cachewrtbuild.git
+        git -C "$CACHE_ACTION_DIR" fetch --depth 1 origin "$CACHEWRTBUILD_COMMIT"
+        git -C "$CACHE_ACTION_DIR" checkout --detach FETCH_HEAD
+        test "$(git -C "$CACHE_ACTION_DIR" rev-parse HEAD)" = "$CACHEWRTBUILD_COMMIT"
+        sed -i 's/post-if:.*/post-if: "!cancelled() \&\& env.SAVE_CACHE == '\''true'\''"/' "$CACHE_ACTION_DIR/action.yml"
+        grep "post-if" "$CACHE_ACTION_DIR/action.yml"
 
     - name: Cache
       id: cache
@@ -222,13 +261,22 @@ jobs:
         prefix: ${{ github.workspace }}/openwrt
 
     - name: SSH connection to Actions
-      uses: owenthereal/action-upterm@v2
+      uses: owenthereal/action-upterm@6c2d60e09009f59cb4c45c88767c78701f14d121 # v2
       if: contains(github.event.action, 'ssh')
       with:
         limit-access-to-actor: true
 
     - name: Compile the firmware
       id: compile
+      env:
+        TARGET: ${{ matrix.target }}
+        EVENT_ACTION: ${{ github.event.action }}
+        CACHE_HIT: ${{ steps.cache.outputs.hit }}
+        SERVER_URL: ${{ github.server_url }}
+        REPOSITORY: ${{ github.repository }}
+        RUN_ID: ${{ github.run_id }}
+        TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+        TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       run: |
         shopt -s extglob
         set -o pipefail
@@ -257,7 +305,7 @@ jobs:
 
         # 检查工具链是否已完整编译，防止工具链半成品污染后续缓存
         if find staging_dir -maxdepth 3 -name ".toolchain_compile" 2>/dev/null | grep -q . \
-           || [ "${{ steps.cache.outputs.hit }}" = "true" ] \
+           || [ "$CACHE_HIT" = "true" ] \
            || [ -d ".ccache" ]; then
           echo "SAVE_CACHE=true" >> "$GITHUB_ENV"
           echo "✅ 检测到完整工具链/有效缓存，任务收尾时将自动上传缓存。"
@@ -283,7 +331,7 @@ jobs:
           KEY_ERRORS=$(grep -n -E "(^| )(error:|fatal error:|undefined reference to|CMake Error|ERROR:|Cannot satisfy the following dependencies|unable to select packages|unsatisfied constraints|Patch failed|Hunk #[0-9]+ FAILED|configure: error:|collect2: error:|ld: )" "$CLEAN_LOG" | tail -n 45 || true)
 
           echo "=================================================================="
-          echo "❌ 编译失败目标: ${{ matrix.target }} (失败模块: ${FAILED_PKG})"
+          echo "❌ 编译失败目标: $TARGET (失败模块: ${FAILED_PKG})"
           echo "=================================================================="
           if [ -n "$KEY_ERRORS" ]; then
             echo "🔍 关键报错摘录:"
@@ -295,10 +343,10 @@ jobs:
           echo "=================================================================="
 
           # 3. 生成 GitHub Actions 顶部错误卡片与 Job Summary 诊断报告
-          echo "::error title=OpenWrt 编译失败 (${{ matrix.target }})::失败模块: ${FAILED_PKG}"
+          echo "::error title=OpenWrt 编译失败 ($TARGET)::失败模块: ${FAILED_PKG}"
           {
-            echo "## ❌ OpenWrt 编译失败诊断 (\`${{ matrix.target }}\`)"
-            echo "- **固件版本**: \`${{ env.VERSION }}\`"
+            echo "## ❌ OpenWrt 编译失败诊断 (\`$TARGET\`)"
+            echo "- **固件版本**: \`$VERSION\`"
             echo "- **失败模块**: \`${FAILED_PKG}\`"
             echo ""
             echo "### 🔍 关键报错摘录"
@@ -317,10 +365,10 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
           # 4. Telegram 失败通知（附带失败模块与运行页直达链接）
-          if [ -n "${{ env.TELEGRAM_TOKEN }}" ] && [[ ! "${{ github.event.action }}" =~ notg ]]; then
-            RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
-            MSG=$(printf "❌ OpenWrt %s %s 编译失败 😂\n📦 失败模块: %s\n🔗 日志详情: %s" "${{ env.VERSION }}" "${{ matrix.target }}" "$FAILED_PKG" "$RUN_URL")
-            curl -s -k --data-urlencode "chat_id=${{ env.TELEGRAM_CHAT_ID }}" --data-urlencode "text=${MSG}" "https://api.telegram.org/bot${{ env.TELEGRAM_TOKEN }}/sendMessage" > /dev/null || true
+          if [ -n "$TELEGRAM_TOKEN" ] && [[ ! "$EVENT_ACTION" =~ notg ]]; then
+            RUN_URL="${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID}"
+            MSG=$(printf "❌ OpenWrt %s %s 编译失败 😂\n📦 失败模块: %s\n🔗 日志详情: %s" "$VERSION" "$TARGET" "$FAILED_PKG" "$RUN_URL")
+            curl -fsS --max-time 30 --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=${MSG}" "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage" > /dev/null || true
           fi
 
           df -hT
@@ -330,7 +378,7 @@ jobs:
         df -hT
 
     - name: Upload error log on failure
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # main
       if: failure() && hashFiles('compile_error_clean.log') != ''
       with:
         name: error-log_${{ env.VERSION }}_${{ matrix.target }}
@@ -340,16 +388,18 @@ jobs:
     - name: Organize files
       id: organize
       continue-on-error: true
+      env:
+        TARGET: ${{ matrix.target }}
       run: |
         shopt -s extglob
         cd openwrt/bin/targets/*/*/
-        cp $GITHUB_WORKSPACE/openwrt/.config ${{matrix.target}}.config || true
-        cp $GITHUB_WORKSPACE/openwrt/build_dir/target-*/linux-*/linux-*/.config ${{matrix.target}}_kernel.config || true
+        cp "$GITHUB_WORKSPACE/openwrt/.config" "$TARGET.config" || true
+        cp "$GITHUB_WORKSPACE"/openwrt/build_dir/target-*/linux-*/.config "${TARGET}_kernel.config" || true
         Emoji=("🎉" "🤞" "✨" "🎁" "🎈" "🎄" "🎨" "💋" "🍓" "🍕" "🍉" "💐" "🌴" "🚀" "🛸" "🗽" "⛅" "🌈" "🔥" "⛄" "🐶" "🏅" "🦄" "🐤")
-        echo "EMOJI=${Emoji[$[$RANDOM % ${#Emoji[@]}]]}" >> $GITHUB_ENV
+        echo "EMOJI=${Emoji[$[$RANDOM % ${#Emoji[@]}]]}" >> "$GITHUB_ENV"
 
     - name: Deploy imagebuilder to server
-      uses: easingthemes/ssh-deploy@main
+      uses: easingthemes/ssh-deploy@35647dbb6c84e9f4c4ff546acffbfe40e5650576 # main
       if: env.SSH_PRIVATE_KEY && ! contains(github.event.action, 'noser')
       with:
         SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
@@ -362,7 +412,7 @@ jobs:
         TARGET: "/www/wwwroot/dl.openwrt.ai/releases/tmp/"
 
     - name: Upload firmware for artifact
-      uses: actions/upload-artifact@main
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # main
       if: env.UPLOAD_FIRMWARE_FOR_ARTIFACT == 'true'
       with:
         name: ${{ env.VERSION }}_${{matrix.target}}
@@ -373,15 +423,17 @@ jobs:
       id: create_release
       if: env.REPO_TOKEN && env.UPLOAD_FIRMWARE_FOR_RELEASE == 'true'
       continue-on-error: true
+      env:
+        TARGET: ${{ matrix.target }}
       run: |
         echo -e "墙内加速下载 🚀:\n" >> release.txt
-        echo -e "[腾讯云] (https://dl.openwrt.ai/firmware/${{matrix.target}}/ ☁)\n" >> release.txt
-        [ ${{ env.WETRANS }} ] && echo -e "[WeTransfer] (${{ env.WETRANS }} 🗽)\n" >> release.txt
-        [ ${{ env.COWURL }} ] && echo -e "[奶牛上传] (${{ env.COWURL }} 🐮)\n" >> release.txt
-        [ ${{ env.NOTICE }} ] && echo -e "${{ env.NOTICE }}" >> release.txt || true
+        echo -e "[腾讯云] (https://dl.openwrt.ai/firmware/$TARGET/ ☁)\n" >> release.txt
+        if [ -n "${WETRANS:-}" ]; then echo -e "[WeTransfer] ($WETRANS 🗽)\n" >> release.txt; fi
+        if [ -n "${COWURL:-}" ]; then echo -e "[奶牛上传] ($COWURL 🐮)\n" >> release.txt; fi
+        if [ -n "${NOTICE:-}" ]; then echo -e "$NOTICE" >> release.txt; fi
 
     - name: Upload firmware for release
-      uses: softprops/action-gh-release@master
+      uses: softprops/action-gh-release@81bcb42c54f46a088f17b147b5c05d4110f4e171 # master
       continue-on-error: true
       if: env.REPO_TOKEN && env.UPLOAD_FIRMWARE_FOR_RELEASE == 'true'
       env:
@@ -392,20 +444,17 @@ jobs:
         tag_name: ${{ env.date }}_${{matrix.target}}
         body_path: release.txt
     
-    - name: WeChat notification
-      continue-on-error: true
-      if: env.SCKEY
-      run: |
-        # [ steps.compile.outputs.status == 'success' ] && curl https://sctapi.ftqq.com/${{ secrets.SCKEY }}.send?text=🎉OpenWrt_${{ env.VERSION }}_${{matrix.target}}编译完成😋|| curl https://sctapi.ftqq.com/${{ secrets.SCKEY }}.send?text=❌OpenWrt_${{ env.VERSION }}_${{matrix.target}}编译失败😂
-
     - name: Telegram notification
       if: env.TELEGRAM_TOKEN && ! contains(github.event.action, 'notg')
       continue-on-error: true
+      env:
+        TARGET: ${{ matrix.target }}
+        TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       run: |
-        curl -k --data chat_id="${{ env.TELEGRAM_CHAT_ID }}" --data "text=🎉 OpenWrt ${{ env.VERSION }} ${{matrix.target}} 编译成功 😋  https://dl.openwrt.ai/firmware/${{matrix.target}}/  ${{ env.COWURL }}   ${{ env.WETRANS }} 🚀" "https://api.telegram.org/bot${{ env.TELEGRAM_TOKEN }}/sendMessage"
+        curl -fsS --max-time 30 --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=🎉 OpenWrt ${VERSION} ${TARGET} 编译成功 😋  https://dl.openwrt.ai/firmware/${TARGET}/  ${COWURL:-}   ${WETRANS:-} 🚀" "https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage"
 
     - name: Delete workflow runs
-      uses: GitRML/delete-workflow-runs@main
+      uses: GitRML/delete-workflow-runs@6c7cf4852e73c46502ee79494d99f5b504cacc6d # main
       continue-on-error: true
       with:
         token: ${{ secrets.TOKEN_KIDDIN9 }}
@@ -413,7 +462,7 @@ jobs:
         keep_minimum_runs: 0
 
     - name: Remove old Releases
-      uses: dev-drprasad/delete-older-releases@master
+      uses: dev-drprasad/delete-older-releases@49df26ac460ea2b7f943d0e33244981fcdfaeea3 # master
       continue-on-error: true
       if: env.UPLOAD_FIRMWARE_FOR_RELEASE == 'true' && !cancelled()
       with:
